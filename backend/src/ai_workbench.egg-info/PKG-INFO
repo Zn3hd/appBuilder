@@ -4,6 +4,8 @@ Version: 0.1.0
 Summary: Local-first AI workbench backend for software projects.
 Requires-Python: >=3.11
 Requires-Dist: fastapi<1.0,>=0.115
+Requires-Dist: python-multipart<1.0,>=0.0.20
+Requires-Dist: pypdf<7.0,>=5.0
 Requires-Dist: uvicorn[standard]<1.0,>=0.30
 Provides-Extra: dev
 Requires-Dist: httpx<1.0,>=0.27; extra == "dev"

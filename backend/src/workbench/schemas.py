@@ -132,6 +132,7 @@ class WorkspacePlanResponse(BaseModel):
 
 class PlanSuggestionRequest(BaseModel):
     description: str = Field(min_length=1, max_length=4000)
+    task_count: int = Field(default=5, ge=3, le=8)
 
     @field_validator("description")
     @classmethod
@@ -167,3 +168,11 @@ class WorkspacePlanSuggestion(BaseModel):
         if not value:
             raise ValueError("Value cannot be empty.")
         return value
+
+
+class AIStatusResponse(BaseModel):
+    available: bool
+    model_available: bool
+    model: str
+    url: str
+    message: str

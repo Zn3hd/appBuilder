@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#111827">
+    <title>AI Workbench — Build from requirements</title>
+    <link rel="stylesheet" href="/static/styles.css">
+    <script src="/static/app.js" defer></script>
+  </head>
+  <body>
+    <header class="topbar">
+      <a class="brand" href="/">AI <span>Workbench</span></a>
+      <div id="ai-status" class="status" role="status" aria-live="polite">Checking local AI…</div>
+    </header>
+    <main>
+      <section class="intro">
+        <p class="eyebrow">FROM REQUIREMENTS TO A RUNNABLE PROJECT</p>
+        <h1>Bring the brief.<br><span>Review before we build.</span></h1>
+        <p class="muted">Upload detailed requirements, optionally add an existing source ZIP for context, approve the supervisor’s plan, then download the generated project.</p>
+      </section>
+
+      <section id="upload-panel" class="panel">
+        <div class="section-heading">
+          <div><p class="eyebrow">STEP 1 · PROJECT BRIEF</p><h2>Give the agents enough detail</h2></div>
+          <span class="tag">Plan approval required</span>
+        </div>
+        <form id="generation-form" class="generation-form">
+          <label class="field">Requirements documents <span class="field-help">PDF, DOCX, TXT, MD, or RST · up to 10 files, 12 MB each</span>
+            <input id="requirements-files" name="requirements" type="file" accept=".pdf,.docx,.txt,.md,.rst" multiple required>
+          </label>
+          <div class="brief-checklist">
+            <strong>A detailed brief should explain</strong>
+            <ul>
+              <li>Who will use the app and what problem it solves.</li>
+              <li>Key user workflows, features, and edge cases.</li>
+              <li>What success looks like for each feature (acceptance criteria).</li>
+              <li>Data, privacy, accessibility, and performance expectations.</li>
+              <li>Required integrations, technical constraints, and deployment environment.</li>
+            </ul>
+            <span class="field-help">At least 100 readable characters are required; extracted text is limited to 60,000 characters.</span>
+          </div>
+          <label class="field">Existing project source <span class="field-help">Optional ZIP · inspected as text context only, never extracted or executed</span>
+            <input id="source-zip" name="source_zip" type="file" accept=".zip">
+          </label>
+          <label class="field">Deployment target <span class="field-help">Be specific about runtime, operating system, or hosting environment</span>
+            <input id="deployment-target" name="deployment_target" value="Local standalone application" required maxlength="500" placeholder="e.g. Windows desktop app, Python 3.12, local only">
+          </label>
+          <div id="selected-files" class="file-summary" aria-live="polite">No requirement documents selected.</div>
+          <button id="start-run" class="button primary" type="submit">Analyze requirements</button>
+        </form>
+        <div class="guardrails">
+          <strong>Local-first safety</strong>
+          <span>Documents and selected source excerpts are sent only to the configured Ollama service. The source ZIP is not included in the result. Generated Python tests may run only inside the configured network-disabled sandbox; no generated code runs on the host. Review results and test generated projects in an isolated environment before deployment.</span>
+        </div>
+      </section>
+
+      <div id="feedback" class="feedback" role="alert" hidden></div>
+      <div id="notice" class="notice" role="status" hidden></div>
+
+      <section id="run-panel" class="panel" hidden>
+        <div class="section-heading">
+          <div><p class="eyebrow">GENERATION RUN</p><h2 id="run-heading">Your project</h2></div>
+          <span id="run-status" class="tag">Starting</span>
+        </div>
+        <p id="run-stage" class="muted" aria-live="polite"></p>
+        <div id="plan-panel" hidden>
+          <div class="section-heading">
+            <div><p class="eyebrow">STEP 2 · SUPERVISOR PLAN</p><h3>Review and edit before approval</h3></div>
+          </div>
+          <label class="field">Project summary
+            <textarea id="plan-summary" rows="3" maxlength="8000"></textarea>
+          </label>
+          <label class="field">Deployment target
+            <input id="plan-target" maxlength="500">
+          </label>
+          <div class="plan-block">
+            <h3>Requirements the plan will satisfy</h3>
+            <ul id="plan-requirements" class="detail-list"></ul>
+          </div>
+          <div class="plan-block">
+            <h3>Assumptions</h3>
+            <ul id="plan-assumptions" class="detail-list"></ul>
+          </div>
+          <div class="plan-block">
+            <h3>Open questions</h3>
+            <ul id="plan-questions" class="detail-list"></ul>
+          </div>
+          <label id="question-acknowledgement" class="acknowledgement" hidden>
+            <input id="acknowledge-questions" type="checkbox">
+            I reviewed these open questions and approve proceeding with them unresolved for this version.
+          </label>
+          <div class="plan-block">
+            <h3>Ordered implementation tasks and acceptance criteria</h3>
+            <ol id="plan-tasks" class="task-list"></ol>
+          </div>
+          <button id="approve-plan" class="button primary" type="button">Approve plan and generate</button>
+        </div>
+        <div id="result-panel" hidden>
+          <div class="plan-block">
+            <h3>Independent code review</h3>
+            <p id="review-summary" class="muted"></p>
+            <ul id="review-findings" class="detail-list"></ul>
+          </div>
+          <div class="plan-block">
+            <h3>Test agent report</h3>
+            <p id="test-summary" class="muted"></p>
+            <ul id="static-checks" class="detail-list"></ul>
+            <div id="sandbox-test-output-panel" hidden>
+              <details>
+                <summary>Isolated test output</summary>
+                <pre id="sandbox-test-output"></pre>
+              </details>
+            </div>
+            <p class="field-help">Generated Python tests run only in a network-disabled, resource-limited container when its trusted local sandbox image is available. Other generated code is not launched. This is not a deployment certification.</p>
+          </div>
+          <a id="download-project" class="button primary download-button" href="#">Download project ZIP</a>
+        </div>
+        <div class="run-actions">
+          <button id="cancel-run" class="button secondary" type="button" hidden>Cancel run</button>
+          <button id="retry-run" class="button secondary" type="button" hidden>Retry run</button>
+          <button id="delete-run" class="text-button" type="button" hidden>Delete saved run</button>
+        </div>
+        <button id="new-run" class="text-button" type="button">Start another project</button>
+      </section>
+      <footer>Local-first by design. Approval stays in your hands.</footer>
+    </main>
+  </body>
+</html>

@@ -1,7 +1,12 @@
 from contextlib import asynccontextmanager
+import logging
 from pathlib import Path
+from logging.handlers import RotatingFileHandler
+from time import perf_counter
 
-from fastapi import FastAPI, HTTPException, Response, status
+from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, Query, Response, UploadFile, status
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
 
 from workbench.ai import (
     AIResponseError,
@@ -9,7 +14,15 @@ from workbench.ai import (
     OllamaClient,
     PlanSuggestionGenerator,
 )
+from workbench.generation import (
+    ApproveGenerationRequest,
+    GenerationConflictError,
+    GenerationError,
+    GenerationNotFoundError,
+    GenerationService,
+)
 from workbench.schemas import (
+    AIStatusResponse,
     HealthResponse,
     PlanSuggestionRequest,
     WorkspaceCreate,
@@ -37,11 +50,32 @@ def create_app(
 ) -> FastAPI:
     store = WorkspaceStore(data_dir or default_data_dir())
     plan_suggestion_generator = ai_client if ai_client is not None else OllamaClient()
+    app_logger = logging.getLogger(f"workbench.app.{id(store)}")
+    app_logger.setLevel(logging.INFO)
+    app_logger.propagate = False
+    generation_service = GenerationService(store.data_dir, plan_suggestion_generator, app_logger)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
         store.initialize()
-        yield
+        log_handler = RotatingFileHandler(
+            store.data_dir / "app.log",
+            maxBytes=2_000_000,
+            backupCount=3,
+            encoding="utf-8",
+        )
+        log_handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+        app_logger.addHandler(log_handler)
+        app_logger.info("Application started.")
+        try:
+            recovered_runs = generation_service.recover_interrupted_runs()
+            if recovered_runs:
+                app_logger.info("Recovered interrupted generation runs=%s", recovered_runs)
+            yield
+        finally:
+            app_logger.info("Application stopped.")
+            app_logger.removeHandler(log_handler)
+            log_handler.close()
 
     app = FastAPI(
         title="AI Workbench API",
@@ -49,12 +83,175 @@ def create_app(
         description="Local-first project workspace service.",
         lifespan=lifespan,
     )
+    static_dir = Path(__file__).parent / "static"
+    app.mount("/static", StaticFiles(directory=static_dir), name="static")
     app.state.workspace_store = store
     app.state.ai_client = plan_suggestion_generator
+
+    @app.middleware("http")
+    async def log_requests(request, call_next):
+        started_at = perf_counter()
+        if (
+            request.url.path == "/api/generation/runs"
+            and request.headers.get("content-length", "").isdigit()
+            and int(request.headers["content-length"]) > 60 * 1024 * 1024
+        ):
+            app_logger.warning("Generation upload rejected: request exceeded 60 MB.")
+            return JSONResponse(status_code=413, content={"detail": "The complete upload must be 60 MB or smaller."})
+        try:
+            response = await call_next(request)
+        except Exception:
+            app_logger.exception(
+                "Request failed method=%s path=%s",
+                request.method,
+                request.url.path,
+            )
+            raise
+
+        duration_ms = (perf_counter() - started_at) * 1000
+        log_method = app_logger.warning if response.status_code >= 400 else app_logger.info
+        log_method(
+            "Request method=%s path=%s status=%s duration_ms=%.1f",
+            request.method,
+            request.url.path,
+            response.status_code,
+            duration_ms,
+        )
+        return response
+
+    @app.get("/", include_in_schema=False)
+    def frontend() -> FileResponse:
+        return FileResponse(static_dir / "index.html")
 
     @app.get("/api/health", response_model=HealthResponse, tags=["health"])
     def health() -> HealthResponse:
         return HealthResponse(status="ok")
+
+    @app.get("/api/ai/status", response_model=AIStatusResponse, tags=["ai"])
+    def ai_status() -> AIStatusResponse:
+        try:
+            return plan_suggestion_generator.get_status()
+        except AIResponseError as error:
+            raise HTTPException(status_code=502, detail=str(error)) from error
+
+    @app.post("/api/generation/runs", status_code=status.HTTP_202_ACCEPTED, tags=["generation"])
+    async def create_generation_run(
+        background_tasks: BackgroundTasks,
+        requirements: list[UploadFile] = File(...),
+        source_zip: UploadFile | None = File(default=None),
+        deployment_target: str = Form(default="Local standalone application"),
+    ) -> dict[str, object]:
+        if len(requirements) > 10:
+            raise HTTPException(status_code=422, detail="Upload no more than 10 requirements documents.")
+        requirement_files: list[tuple[str, bytes]] = []
+        total_size = 0
+        for upload in requirements:
+            content = await upload.read(12 * 1024 * 1024 + 1)
+            total_size += len(content)
+            if len(content) > 12 * 1024 * 1024:
+                raise HTTPException(status_code=413, detail=f"{upload.filename or 'Document'} exceeds the 12 MB file limit.")
+            if total_size > 30 * 1024 * 1024:
+                raise HTTPException(status_code=413, detail="Requirements documents exceed the 30 MB total limit.")
+            requirement_files.append((upload.filename or "requirements.txt", content))
+        source_content = None
+        if source_zip is not None and source_zip.filename:
+            if Path(source_zip.filename).suffix.casefold() != ".zip":
+                raise HTTPException(status_code=422, detail="The optional existing project must be a ZIP file.")
+            source_content = await source_zip.read(25 * 1024 * 1024 + 1)
+            if len(source_content) > 25 * 1024 * 1024:
+                raise HTTPException(status_code=413, detail="The optional source ZIP must be 25 MB or smaller.")
+        try:
+            run_id = generation_service.create_run(requirement_files, source_content, deployment_target)
+        except GenerationError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
+        background_tasks.add_task(generation_service.analyze, run_id, generation_service.get_attempt_id(run_id))
+        return generation_service.get_run(run_id)
+
+    @app.get("/api/generation/runs/{run_id}", tags=["generation"])
+    def get_generation_run(run_id: str) -> dict[str, object]:
+        try:
+            return generation_service.get_run(run_id)
+        except GenerationNotFoundError as error:
+            raise HTTPException(status_code=404, detail=str(error)) from error
+
+    @app.post("/api/generation/runs/{run_id}/approve", status_code=status.HTTP_202_ACCEPTED, tags=["generation"])
+    def approve_generation_run(
+        run_id: str,
+        background_tasks: BackgroundTasks,
+        request: ApproveGenerationRequest | None = None,
+    ) -> dict[str, object]:
+        try:
+            generation_service.approve(
+                run_id,
+                request.plan if request is not None else None,
+                request.acknowledge_questions if request is not None else False,
+            )
+        except GenerationNotFoundError as error:
+            raise HTTPException(status_code=404, detail=str(error)) from error
+        except GenerationConflictError as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
+        except GenerationError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
+        background_tasks.add_task(generation_service.generate, run_id, generation_service.get_attempt_id(run_id))
+        return generation_service.get_run(run_id)
+
+    @app.post("/api/generation/runs/{run_id}/cancel", tags=["generation"])
+    def cancel_generation_run(run_id: str) -> dict[str, object]:
+        try:
+            generation_service.cancel(run_id)
+            return generation_service.get_run(run_id)
+        except GenerationNotFoundError as error:
+            raise HTTPException(status_code=404, detail=str(error)) from error
+        except GenerationConflictError as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
+
+    @app.post("/api/generation/runs/{run_id}/retry", status_code=status.HTTP_202_ACCEPTED, tags=["generation"])
+    def retry_generation_run(run_id: str, background_tasks: BackgroundTasks) -> dict[str, object]:
+        try:
+            run = generation_service.retry(run_id)
+            attempt_id = generation_service.get_attempt_id(run_id)
+            if run["status"] == "generating":
+                background_tasks.add_task(generation_service.generate, run_id, attempt_id)
+            else:
+                background_tasks.add_task(generation_service.analyze, run_id, attempt_id)
+            return generation_service.get_run(run_id)
+        except GenerationNotFoundError as error:
+            raise HTTPException(status_code=404, detail=str(error)) from error
+        except GenerationConflictError as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
+
+    @app.delete("/api/generation/runs", tags=["generation"])
+    def cleanup_generation_runs(
+        retention_days: int = Query(default=30, ge=1, le=3650),
+    ) -> dict[str, int]:
+        try:
+            return {"deleted": generation_service.cleanup_runs(retention_days)}
+        except GenerationError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
+
+    @app.delete("/api/generation/runs/{run_id}", status_code=status.HTTP_204_NO_CONTENT, tags=["generation"])
+    def delete_generation_run(run_id: str) -> Response:
+        try:
+            generation_service.delete_run(run_id)
+        except GenerationNotFoundError as error:
+            raise HTTPException(status_code=404, detail=str(error)) from error
+        except GenerationConflictError as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
+        return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+    @app.get("/api/generation/runs/{run_id}/artifact", tags=["generation"])
+    def download_generation_artifact(run_id: str) -> FileResponse:
+        try:
+            artifact = generation_service.get_artifact(run_id)
+        except GenerationNotFoundError as error:
+            raise HTTPException(status_code=404, detail=str(error)) from error
+        except GenerationConflictError as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
+        return FileResponse(
+            artifact,
+            media_type="application/zip",
+            filename=f"generated-project-{run_id[:8]}.zip",
+        )
 
     @app.get("/api/workspaces", response_model=list[WorkspaceResponse], tags=["workspaces"])
     def list_workspaces() -> list[WorkspaceResponse]:
@@ -121,7 +318,11 @@ def create_app(
         if workspace is None:
             raise HTTPException(status_code=404, detail="Workspace not found.")
         try:
-            return plan_suggestion_generator.suggest_plan(workspace.name, request.description)
+            return plan_suggestion_generator.suggest_plan(
+                workspace.name,
+                request.description,
+                request.task_count,
+            )
         except AIServiceUnavailableError as error:
             raise HTTPException(status_code=503, detail=str(error)) from error
         except AIResponseError as error:
