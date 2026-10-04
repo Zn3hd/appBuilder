@@ -4,20 +4,79 @@ This file is the compact continuity record for ongoing development. Add an entry
 
 When resuming work, read this file and `TODO.md` first, then inspect only the relevant code and Git diff. Do not use this log as a substitute for source code or test results.
 
+### 2026-10-04 — Route AI providers per agent role
+
+- Status: implemented; `pytest -q` passes (77 tests). Pylance syntax/signature checks pass for changed backend modules, and the live UI loads the five configured role defaults without browser errors.
+- Changed: replaced the single provider/model selection with editable per-role defaults for supervisor, context, generator, reviewer, and tester. Added a real context-model call, provider readiness labels, server-enforced cloud-data acknowledgement, bounded 429 backoff, optional per-role Ollama fallback, run/daily token estimates and caps, and role/fallback/usage data in saved runs and generated reports. Configured provider-key values are redacted from submitted text and model output; raw uploaded documents and source ZIP bytes are not retained with runs.
+- Documentation: updated provider setup and usage guidance; corrected the current-state summary and added follow-up items to `TODO.md`.
+- Safety: the existing Docker sandbox and non-execution behavior are unchanged.
+
 ## Current Project State
 
-Updated: 2026-10-03
+Updated: 2026-10-04
 
-- The worktree contains implementation for local workspaces and plans, Ollama-backed planning, and an approval-gated requirements-to-project-ZIP generation flow with code review and verification reporting.
+- Generation now selects provider/model independently for the supervisor, context, code generator, reviewer, and tester. Defaults are in `backend/src/workbench/ai_role_defaults.toml` and can be overridden with role-specific environment variables; optional local Ollama fallback is off by default.
+- The supervisor, context, generator, reviewer, and tester are model-calling roles in the approval-gated requirements-to-project-ZIP pipeline. The separate workspace plan-suggestion endpoint remains Ollama-backed.
+- Cloud credentials come from backend environment variables only; role settings require acknowledgement before any cloud run. Provider/model and approximate token usage are recorded per run and included in the generated report.
+- Rate-limit retries, optional role fallback, and configurable daily per-provider token caps are implemented. No account-specific caps are assumed.
 - The current generation flow validates uploaded documents and source ZIP context, checks Python/JSON syntax without execution, and runs generated Python tests only in the isolated container described below.
 - Significant uncommitted changes were already present when this log was started. Their earlier history is not available in this session; check `git status` and `git diff` before changing or attributing them.
-- The full project suite passed after the latest sandbox and lifecycle changes; details are recorded in the latest entries.
+- The sandbox image is built and a live restricted-container test passed; Docker Desktop's Linux engine is responding.
+- OCR support, per-requirement traceability, and eight built-in packaging profiles are implemented; see the latest entries below.
 - The generation-run lifecycle now includes cooperative cancellation, manual retention cleanup, restart recovery, and retries; see the latest entry below.
 - Generated Python tests can run inside a hardened, offline container; other generated project code is not launched. If Docker or the trusted image is unavailable, test status is explicitly `not_run`.
-- Docker Desktop has been installed, but its engine cannot start because virtualization support is not detected. A Windows restart and/or firmware/Windows virtualization setup is still needed before the live sandbox check; see `TODO.md`.
-- Next planned development after the runtime is available: live Docker sandbox validation, then OCR and requirement traceability; see `TODO.md`.
+- Docker Desktop and WSL2 are running with the Linux engine available. Built-in packaging checks validate output structure but do not build or launch generated applications.
 
 ## Entries
+
+### 2026-10-04 — Add selectable LangChain AI providers
+
+- Status: implemented; provider adapters, run persistence, UI configuration, and API-key safeguards are covered by tests.
+- Changed: added LangChain chat adapters for Ollama, Google Gemini Flash, Groq, and OpenRouter while preserving the sequential agent workflow. This initial one-provider-per-run selection has since been replaced by per-role provider/model routing in the entry above. Cloud keys remain environment-only.
+- Validation: provider adapter, readiness, environment-key, and generation API regression tests pass. Live requests to paid/cloud providers require user-supplied keys and were not made.
+- Follow-up: set the desired provider key in the backend process environment to enable cloud options.
+
+### 2026-10-04 — Add macOS application bundle packaging profile
+
+- Status: implemented; API-to-ZIP packaging checks pass.
+- Changed: added a macOS Python 3.12 app-bundle profile that packages a PyInstaller build guidance file, a macOS-specific build document, and deployment instructions for manual `dist/app.app` creation and optional Apple code signing. The profile is exposed in the UI, recognized by the backend, and validated through the generation ZIP contract.
+- Validation: full project tests pass after adding the new targeting and profile-check coverage; generated ZIPs include `BUILD_MACOS.md`, `requirements-build.txt`, and `DEPLOYMENT.md` for the macOS target without executing any generated app bundle.
+- Follow-up: none; this completes the host-native packaging profile set for the current supported platforms.
+
+### 2026-10-04 — Add Inno Setup installer packaging profile
+
+- Status: implemented; API-to-ZIP installer artifact checks pass.
+- Changed: added a Windows Python 3.12 installer profile which builds on the PyInstaller output profile, generates a per-run stable Inno Setup AppId, adds a user-level installer script with Start menu/optional desktop shortcuts and uninstall support, and documents Inno compilation and optional Authenticode signing via a certificate-store thumbprint. Signing credentials remain external; signing and executable builds are manual.
+- Validation: generation API and downloaded ZIP tests verify required installer contents, per-run AppId format, install/uninstall-related directives, output paths, and safe manual signing guidance; invalid entry-point checks and UI selection are covered.
+- Follow-up: decide whether to add macOS-native application packaging.
+
+### 2026-10-04 — Add Windows PyInstaller packaging profile
+
+- Status: implemented; end-to-end package artifact and instruction checks pass.
+- Changed: added a Windows Python 3.12 profile that packages runtime requirements separately from pinned-major PyInstaller build tooling and provides PowerShell instructions for manually building a single-file executable. The generated project includes deployment/build docs; UI, report, and packaging checks expose the profile. The workbench does not run PyInstaller or execute generated code.
+- Validation: covered profile creation through the generation API and ZIP download, required entry-point rejection, UI option availability, build command, and explicit non-execution notice.
+- Follow-up: expanded Windows packaging with the Inno Setup installer profile above.
+
+### 2026-10-04 — Add Java 21 Spring Boot packaging profile
+
+- Status: implemented; end-to-end packaging and artifact-contract tests pass.
+- Changed: added a Maven/Spring Boot Java 21 Docker profile with a multi-stage build and non-root runtime, Compose port mapping, secret-aware Docker ignore rules, deployment instructions, plan/UI target choice, and package checks for the web dependency, build plugin, Java 21 compiler configuration, and application entry point.
+- Validation: full project test suite and Python diagnostics pass; tests exercise Java-profile generation through downloaded ZIP creation and reject missing Spring Boot/Java entry-point requirements. The generated application is not built or launched by the workbench.
+- Follow-up: expanded host-native packaging with the Windows PyInstaller profile above.
+
+### 2026-10-04 — Add target-specific packaging profiles
+
+- Status: implemented; supported-profile API-to-ZIP tests pass.
+- Changed: added local Python 3.12 and Dockerized Python 3.12, Node.js 22, and Go 1.26 profiles. The generator preserves the selected deployment target, requests profile-conforming entry points, injects deterministic deployment documentation and container files, validates required artifacts, and reports packaging checks. Custom target strings remain accepted without a built-in template. Java 21 was added in the subsequent entry.
+- Validation: full project suite passed (45 tests), including successful end-to-end packaging for all four profiles, target-specific Dockerfile/compose contract checks, and rejection of incomplete supported layouts. Generated Dockerfiles and applications are not built or launched automatically.
+- Follow-up: decide which additional runtimes or host-native packaging formats to support.
+
+### 2026-10-04 — Validate Docker sandbox and add OCR and requirement traceability
+
+- Status: completed; Docker sandbox live integration and project tests pass.
+- Changed: built the trusted `ai-workbench-python-sandbox:1` image, confirmed the Linux Docker engine, and verified a representative generated pytest file passed through the application's hardened container runner. Added scanned-PDF OCR with optional local OCR dependencies, broader text document support, and requirement-to-task mappings in plans and generated reports.
+- Validation: live isolated container run passed (1 test); full project suite passed (38 tests). OCR extraction and traceability are covered by tests. OCR of scanned documents additionally requires the Tesseract executable to be installed on the host.
+- Follow-up: completed in the subsequent packaging-profile entry above.
 
 ### 2026-10-03 — Add isolated generated Python test execution
 

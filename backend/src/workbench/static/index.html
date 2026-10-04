@@ -43,15 +43,79 @@
           <label class="field">Existing project source <span class="field-help">Optional ZIP · inspected as text context only, never extracted or executed</span>
             <input id="source-zip" name="source_zip" type="file" accept=".zip">
           </label>
-          <label class="field">Deployment target <span class="field-help">Be specific about runtime, operating system, or hosting environment</span>
-            <input id="deployment-target" name="deployment_target" value="Local standalone application" required maxlength="500" placeholder="e.g. Windows desktop app, Python 3.12, local only">
+          <div class="role-provider-shortcut">
+            <label class="field" for="same-provider">Use the same provider for all roles
+              <select id="same-provider"></select>
+            </label>
+            <button id="apply-same-provider" class="button secondary" type="button">Apply to all roles</button>
+          </div>
+          <div id="role-configurations" class="role-configurations">
+            <section class="role-config" data-role="supervisor">
+              <h3>Supervisor / planner</h3>
+              <label class="field">Provider <select class="role-provider" id="provider-supervisor"></select></label>
+              <span id="provider-status-supervisor" class="field-help" aria-live="polite"></span>
+              <label class="field">Model
+                <input class="role-model" id="model-supervisor" maxlength="160" required>
+              </label>
+              <label class="role-fallback-label"><input class="role-fallback" id="fallback-supervisor" type="checkbox"> Fall back to local Ollama if unavailable</label>
+            </section>
+            <section class="role-config" data-role="context">
+              <h3>Context</h3>
+              <label class="field">Provider <select class="role-provider" id="provider-context"></select></label>
+              <span id="provider-status-context" class="field-help" aria-live="polite"></span>
+              <label class="field">Model <input class="role-model" id="model-context" maxlength="160" required></label>
+              <label class="role-fallback-label"><input class="role-fallback" id="fallback-context" type="checkbox"> Fall back to local Ollama if unavailable</label>
+            </section>
+            <section class="role-config" data-role="code_generator">
+              <h3>Code generator</h3>
+              <label class="field">Provider <select class="role-provider" id="provider-code_generator"></select></label>
+              <span id="provider-status-code_generator" class="field-help" aria-live="polite"></span>
+              <label class="field">Model <input class="role-model" id="model-code_generator" maxlength="160" required></label>
+              <label class="role-fallback-label"><input class="role-fallback" id="fallback-code_generator" type="checkbox"> Fall back to local Ollama if unavailable</label>
+            </section>
+            <section class="role-config" data-role="reviewer">
+              <h3>Code reviewer</h3>
+              <label class="field">Provider <select class="role-provider" id="provider-reviewer"></select></label>
+              <span id="provider-status-reviewer" class="field-help" aria-live="polite"></span>
+              <label class="field">Model <input class="role-model" id="model-reviewer" maxlength="160" required></label>
+              <label class="role-fallback-label"><input class="role-fallback" id="fallback-reviewer" type="checkbox"> Fall back to local Ollama if unavailable</label>
+            </section>
+            <section class="role-config" data-role="tester">
+              <h3>Tester</h3>
+              <label class="field">Provider <select class="role-provider" id="provider-tester"></select></label>
+              <span id="provider-status-tester" class="field-help" aria-live="polite"></span>
+              <label class="field">Model <input class="role-model" id="model-tester" maxlength="160" required></label>
+              <label class="role-fallback-label"><input class="role-fallback" id="fallback-tester" type="checkbox"> Fall back to local Ollama if unavailable</label>
+            </section>
+          </div>
+          <span class="field-help">Model names are free text. Rate limits are retried with backoff; update a model name if the provider reports it missing. API keys are environment-only and never returned or saved.</span>
+          <div id="cloud-data-notice" class="cloud-data-notice" hidden>
+            <strong>Cloud data disclosure</strong>
+            <span>Requirement text and source context are sent to each selected cloud provider. Free tiers may use submitted content to improve their products. Review each provider’s terms before continuing.</span>
+            <label class="acknowledgement">
+              <input id="acknowledge-cloud" type="checkbox">
+              I understand and acknowledge that selected cloud providers will receive this content.
+            </label>
+          </div>
+          <label class="field">Deployment target <span class="field-help">Select a packaging profile or enter a custom target. Built-in profiles: local Python 3.12, macOS app bundle, Windows PyInstaller or Inno Setup installer, Dockerized Python 3.12, Node.js 22, Go 1.26, and Java 21 Spring Boot web services.</span>
+            <input id="deployment-target" name="deployment_target" list="deployment-target-options" value="Local Python application (Python 3.12)" required maxlength="500" placeholder="Choose a supported profile or enter a custom target">
+            <datalist id="deployment-target-options">
+              <option value="Local Python application (Python 3.12)"></option>
+              <option value="Windows Python application (PyInstaller, Python 3.12)"></option>
+              <option value="Windows Python installer (PyInstaller + Inno Setup, Python 3.12)"></option>
+              <option value="macOS application bundle (Python 3.12)"></option>
+              <option value="Dockerized Python web service (Python 3.12)"></option>
+              <option value="Dockerized Node.js web service (Node.js 22)"></option>
+              <option value="Dockerized Go web service (Go 1.26)"></option>
+              <option value="Dockerized Java web service (Java 21, Spring Boot)"></option>
+            </datalist>
           </label>
           <div id="selected-files" class="file-summary" aria-live="polite">No requirement documents selected.</div>
           <button id="start-run" class="button primary" type="submit">Analyze requirements</button>
         </form>
         <div class="guardrails">
           <strong>Local-first safety</strong>
-          <span>Documents and selected source excerpts are sent only to the configured Ollama service. The source ZIP is not included in the result. Generated Python tests may run only inside the configured network-disabled sandbox; no generated code runs on the host. Review results and test generated projects in an isolated environment before deployment.</span>
+          <span>Requirements and selected source excerpts are sent to the AI provider you choose; cloud providers process them outside your device. Choose local Ollama to keep prompts on your machine. API keys are configured on the backend and are not stored by this app. The source ZIP is not included in the result. Generated Python tests may run only inside the configured network-disabled sandbox; no generated code runs on the host. Review results and test generated projects in an isolated environment before deployment.</span>
         </div>
       </section>
 
@@ -63,6 +127,8 @@
           <div><p class="eyebrow">GENERATION RUN</p><h2 id="run-heading">Your project</h2></div>
           <span id="run-status" class="tag">Starting</span>
         </div>
+        <p id="run-ai-provider" class="field-help"></p>
+        <div id="run-usage" class="usage-panel" aria-live="polite"></div>
         <p id="run-stage" class="muted" aria-live="polite"></p>
         <div id="plan-panel" hidden>
           <div class="section-heading">

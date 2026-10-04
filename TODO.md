@@ -23,9 +23,14 @@
 - [x] Maintain a concise development change log for current status, implemented work, validation, and next steps.
 - [x] Add generation cancellation, manual retention cleanup, restart recovery, and retry support.
 - [x] Add fail-closed Docker sandbox support for generated Python tests with network, filesystem, resource, and timeout restrictions.
+- [x] Add packaging profiles for local Python 3.12, Windows PyInstaller and Inno Setup, and Dockerized Python 3.12, Node.js 22, Go 1.26, and Java 21 Spring Boot services, with artifact checks.
+- [x] Build the sandbox image and perform a live Docker integration test.
+- [x] Add OCR and broader document support, plus per-requirement traceability.
+- [x] Decide to add macOS-native application packaging as a supported PyInstaller app-bundle profile, alongside the existing Windows and Docker packaging templates.
+- [x] Add LangChain provider adapters for Ollama/Qwen, Gemini Flash, Groq, and OpenRouter with environment-only cloud credentials.
+- [x] Add editable per-role provider/model defaults, context-agent model routing, cloud consent, rate-limit retries, optional local fallback, and run/daily token estimates.
 
 ## Next
 
-1. [ ] Build the sandbox image and perform a live Docker integration test when a container runtime is available.
-2. [ ] Add OCR and broader document support, plus per-requirement traceability.
-3. [ ] Add target-specific packaging templates and end-to-end checks for supported deployment targets.
+- [ ] Configure cloud provider credentials locally and verify the selected model identifiers against each provider before making a live cloud run.
+- [ ] Set account-specific daily token caps in `ai_role_defaults.toml` or the documented environment variables, then review usage estimates during local testing.

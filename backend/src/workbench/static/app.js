@@ -1,4 +1,5 @@
-const state = { run: null, pollTimer: null };
+const ROLE_IDS = ["supervisor", "context", "code_generator", "reviewer", "tester"];
+const state = { run: null, pollTimer: null, providers: new Map(), roleDefaults: {} };
 const RUN_STORAGE_KEY = "ai-workbench-run-id";
 const byId = (id) => document.getElementById(id);
 
@@ -62,6 +63,72 @@ async function loadAIStatus() {
   } catch (error) {
     badge.textContent = error.message;
     badge.className = "status offline";
+  }
+}
+
+function selectedRoles() {
+  return Object.fromEntries(ROLE_IDS.map((role) => [
+    role,
+    {
+      provider: byId(`provider-${role}`).value,
+      model: byId(`model-${role}`).value.trim(),
+      fallback_to_ollama: byId(`fallback-${role}`).checked,
+    },
+  ]));
+}
+
+function updateRoleStatus(role) {
+  const provider = state.providers.get(byId(`provider-${role}`).value);
+  const status = byId(`provider-status-${role}`);
+  if (!provider) {
+    status.textContent = "Provider status unavailable.";
+    return;
+  }
+  status.textContent = provider.available
+    ? provider.status
+    : `${provider.status} · unavailable: ${provider.message}`;
+}
+
+function updateCloudNotice() {
+  const hasCloudRole = Object.values(selectedRoles()).some((settings) => settings.provider !== "ollama");
+  byId("cloud-data-notice").hidden = !hasCloudRole;
+  if (!hasCloudRole) byId("acknowledge-cloud").checked = false;
+}
+
+function applyRoleDefaults() {
+  for (const role of ROLE_IDS) {
+    const settings = state.roleDefaults[role];
+    if (!settings) continue;
+    byId(`provider-${role}`).value = settings.provider;
+    byId(`model-${role}`).value = settings.model;
+    byId(`fallback-${role}`).checked = settings.fallback_to_ollama;
+    updateRoleStatus(role);
+  }
+  updateCloudNotice();
+}
+
+async function loadAIProviders() {
+  try {
+    const result = await api("/api/ai/providers");
+    state.providers = new Map(result.providers.map((provider) => [provider.id, provider]));
+    state.roleDefaults = result.roles;
+    const selectors = [
+      byId("same-provider"),
+      ...ROLE_IDS.map((role) => byId(`provider-${role}`)),
+    ];
+    for (const selector of selectors) {
+      selector.replaceChildren();
+      for (const provider of result.providers) {
+        const option = document.createElement("option");
+        option.value = provider.id;
+        option.textContent = `${provider.label} · ${provider.status}`;
+        option.disabled = !provider.available;
+        selector.append(option);
+      }
+    }
+    applyRoleDefaults();
+  } catch (error) {
+    reportError(error);
   }
 }
 
@@ -177,11 +244,41 @@ function renderReview(run) {
   byId("result-panel").hidden = false;
 }
 
+function renderRunUsage(run) {
+  const container = byId("run-usage");
+  container.replaceChildren();
+  const roles = run.roles || {};
+  for (const role of ROLE_IDS) {
+    const settings = roles[role] || {};
+    const fallback = settings.fallback_used ? " · local Ollama fallback used" : "";
+    const line = document.createElement("div");
+    line.textContent = `${role.replaceAll("_", " ")}: ${settings.actual_provider || settings.provider || "unknown"} / ${settings.actual_model || settings.model || "unknown"}${fallback}`;
+    container.append(line);
+  }
+  const usage = run.token_usage || {};
+  const total = document.createElement("div");
+  total.textContent = `Run estimate: ${usage.total_tokens || 0} tokens (${usage.input_tokens || 0} input, ${usage.output_tokens || 0} output).`;
+  container.append(total);
+  for (const [provider, value] of Object.entries(usage.by_provider || {})) {
+    const line = document.createElement("div");
+    line.textContent = `This run · ${provider}: ${value.total_tokens} estimated tokens (${value.input_tokens} input, ${value.output_tokens} output).`;
+    container.append(line);
+  }
+  for (const [provider, value] of Object.entries(run.daily_usage || {})) {
+    const line = document.createElement("div");
+    const cap = value.cap === null || value.cap === undefined ? "cap not configured" : `of ${value.cap} daily tokens`;
+    line.textContent = `${provider}: ${value.tokens} estimated tokens today ${cap}.`;
+    container.append(line);
+  }
+}
+
 function updateRunView(run) {
   state.run = run;
   localStorage.setItem(RUN_STORAGE_KEY, run.id);
   byId("run-heading").textContent = run.plan?.summary?.slice(0, 90) || "Your project";
   byId("run-status").textContent = run.status.replaceAll("_", " ");
+  byId("run-ai-provider").textContent = "Provider/model choices are saved per role; token counts are approximate.";
+  renderRunUsage(run);
   byId("run-stage").textContent = run.stage || "";
   byId("run-panel").hidden = false;
   const active = run.status === "analyzing" || run.status === "generating";
@@ -237,10 +334,31 @@ byId("requirements-files").addEventListener("change", (event) => {
     : "No requirement documents selected.";
 });
 
+for (const role of ROLE_IDS) {
+  byId(`provider-${role}`).addEventListener("change", () => {
+    updateRoleStatus(role);
+    updateCloudNotice();
+  });
+}
+byId("apply-same-provider").addEventListener("click", () => {
+  const provider = byId("same-provider").value;
+  for (const role of ROLE_IDS) {
+    byId(`provider-${role}`).value = provider;
+    updateRoleStatus(role);
+  }
+  updateCloudNotice();
+});
+
 byId("generation-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   clearMessages();
   stopPolling();
+  const roles = selectedRoles();
+  const cloudSelected = Object.values(roles).some((settings) => settings.provider !== "ollama");
+  if (cloudSelected && !byId("acknowledge-cloud").checked) {
+    reportError(new Error("Acknowledge the cloud data disclosure before starting this run."));
+    return;
+  }
   const button = byId("start-run");
   setBusy(button, true, "Analyzing requirements…");
   try {
@@ -249,6 +367,8 @@ byId("generation-form").addEventListener("submit", async (event) => {
     const source = byId("source-zip").files[0];
     if (source) data.append("source_zip", source);
     data.append("deployment_target", byId("deployment-target").value);
+    data.append("roles", JSON.stringify(roles));
+    data.append("cloud_acknowledged", String(!cloudSelected || byId("acknowledge-cloud").checked));
     const run = await api("/api/generation/runs", { method: "POST", body: data });
     state.run = run;
     byId("upload-panel").hidden = true;
@@ -341,14 +461,15 @@ byId("new-run").addEventListener("click", () => {
   state.run = null;
   localStorage.removeItem(RUN_STORAGE_KEY);
   byId("generation-form").reset();
-  byId("deployment-target").value = "Local standalone application";
+  byId("deployment-target").value = "Local Python application (Python 3.12)";
+  applyRoleDefaults();
   byId("selected-files").textContent = "No requirement documents selected.";
   byId("run-panel").hidden = true;
   byId("upload-panel").hidden = false;
 });
 
 async function start() {
-  await loadAIStatus();
+  await Promise.all([loadAIStatus(), loadAIProviders()]);
   const savedRunId = localStorage.getItem(RUN_STORAGE_KEY);
   if (!savedRunId) return;
   try {

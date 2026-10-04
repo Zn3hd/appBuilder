@@ -1,4 +1,5 @@
 from contextlib import asynccontextmanager
+import json
 import logging
 from pathlib import Path
 from logging.handlers import RotatingFileHandler
@@ -13,6 +14,16 @@ from workbench.ai import (
     AIServiceUnavailableError,
     OllamaClient,
     PlanSuggestionGenerator,
+)
+from workbench.ai_providers import (
+    PROVIDERS,
+    ROLE_IDS,
+    create_provider_client,
+    daily_token_caps,
+    provider_options,
+    provider_status,
+    redact_api_keys,
+    role_defaults,
 )
 from workbench.generation import (
     ApproveGenerationRequest,
@@ -53,7 +64,13 @@ def create_app(
     app_logger = logging.getLogger(f"workbench.app.{id(store)}")
     app_logger.setLevel(logging.INFO)
     app_logger.propagate = False
-    generation_service = GenerationService(store.data_dir, plan_suggestion_generator, app_logger)
+    ai_client_factory = create_provider_client if ai_client is None else None
+    generation_service = GenerationService(
+        store.data_dir,
+        plan_suggestion_generator,
+        app_logger,
+        ai_client_factory=ai_client_factory,
+    )
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
@@ -134,13 +151,76 @@ def create_app(
         except AIResponseError as error:
             raise HTTPException(status_code=502, detail=str(error)) from error
 
+    @app.get("/api/ai/providers", tags=["ai"])
+    def ai_providers() -> dict[str, object]:
+        return {
+            "providers": provider_options(),
+            "roles": role_defaults(),
+            "daily_token_caps": daily_token_caps(),
+        }
+
     @app.post("/api/generation/runs", status_code=status.HTTP_202_ACCEPTED, tags=["generation"])
     async def create_generation_run(
         background_tasks: BackgroundTasks,
         requirements: list[UploadFile] = File(...),
         source_zip: UploadFile | None = File(default=None),
         deployment_target: str = Form(default="Local standalone application"),
+        roles: str | None = Form(default=None),
+        cloud_acknowledged: bool = Form(default=False),
+        ai_provider: str | None = Form(default=None),
+        ai_model: str | None = Form(default=None),
     ) -> dict[str, object]:
+        try:
+            selected_roles = json.loads(roles) if roles is not None else role_defaults()
+        except (json.JSONDecodeError, TypeError) as error:
+            raise HTTPException(status_code=422, detail="Role settings must be valid JSON.") from error
+        if not isinstance(selected_roles, dict) or set(selected_roles) != set(ROLE_IDS):
+            raise HTTPException(status_code=422, detail="Choose provider and model settings for every role.")
+        if ai_provider is not None:
+            if ai_provider not in PROVIDERS:
+                raise HTTPException(status_code=422, detail="Choose a supported AI provider.")
+            common_model = ai_model
+            selected_roles = {
+                role: {
+                    **settings,
+                    "provider": ai_provider,
+                    "model": common_model or settings.get("model"),
+                }
+                for role, settings in selected_roles.items()
+            }
+        uses_cloud = any(
+            isinstance(settings, dict)
+            and isinstance(settings.get("provider"), str)
+            and settings.get("provider") in PROVIDERS
+            and not PROVIDERS[settings["provider"]]["local"]
+            for settings in selected_roles.values()
+        )
+        for role, settings in selected_roles.items():
+            if not isinstance(settings, dict):
+                raise HTTPException(status_code=422, detail=f"Choose valid provider settings for {role}.")
+            provider = settings.get("provider")
+            if not isinstance(provider, str) or provider not in PROVIDERS or not isinstance(settings.get("model"), str):
+                raise HTTPException(status_code=422, detail=f"Choose a supported provider and model for {role}.")
+            if not isinstance(settings.get("fallback_to_ollama", False), bool):
+                raise HTTPException(status_code=422, detail=f"Choose a valid fallback setting for {role}.")
+            try:
+                status_info = provider_status(provider, settings["model"])
+            except ValueError as error:
+                raise HTTPException(status_code=422, detail=f"{role}: {error}") from error
+            if (
+                not status_info.available
+                and ai_client is None
+                and not settings.get("fallback_to_ollama", False)
+            ):
+                raise HTTPException(status_code=503, detail=f"{role}: {status_info.message}")
+        if uses_cloud and not cloud_acknowledged:
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    "Acknowledge that requirements and source context will be sent to cloud providers "
+                    "and that free tiers may use submitted content to improve their products."
+                ),
+            )
         if len(requirements) > 10:
             raise HTTPException(status_code=422, detail="Upload no more than 10 requirements documents.")
         requirement_files: list[tuple[str, bytes]] = []
@@ -149,7 +229,8 @@ def create_app(
             content = await upload.read(12 * 1024 * 1024 + 1)
             total_size += len(content)
             if len(content) > 12 * 1024 * 1024:
-                raise HTTPException(status_code=413, detail=f"{upload.filename or 'Document'} exceeds the 12 MB file limit.")
+                filename = redact_api_keys(upload.filename or "Document")
+                raise HTTPException(status_code=413, detail=f"{filename} exceeds the 12 MB file limit.")
             if total_size > 30 * 1024 * 1024:
                 raise HTTPException(status_code=413, detail="Requirements documents exceed the 30 MB total limit.")
             requirement_files.append((upload.filename or "requirements.txt", content))
@@ -161,7 +242,12 @@ def create_app(
             if len(source_content) > 25 * 1024 * 1024:
                 raise HTTPException(status_code=413, detail="The optional source ZIP must be 25 MB or smaller.")
         try:
-            run_id = generation_service.create_run(requirement_files, source_content, deployment_target)
+            run_id = generation_service.create_run(
+                requirement_files,
+                source_content,
+                deployment_target,
+                role_settings=selected_roles,
+            )
         except GenerationError as error:
             raise HTTPException(status_code=422, detail=str(error)) from error
         background_tasks.add_task(generation_service.analyze, run_id, generation_service.get_attempt_id(run_id))
