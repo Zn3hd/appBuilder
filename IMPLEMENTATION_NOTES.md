@@ -1,5 +1,9 @@
 # Release-gate and review-loop improvements
 
+This records the original release-gate patch. Later implementation details and
+current limitations are in `PHASE2_IMPLEMENTATION.md`, `PHASE3_IMPLEMENTATION.md`
+and `PHASE4_IMPLEMENTATION.md`.
+
 This patch preserves the existing five-agent architecture, provider selection, approval workflow, API routes, and ZIP packaging.
 
 ## Implemented

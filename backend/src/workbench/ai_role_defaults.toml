@@ -27,4 +27,4 @@ fallback_to_ollama = false
 ollama_model = "qwen2.5-coder:3b"
 
 [daily_token_caps]
-# Add provider = integer entries to configure local daily token estimates.
+# Add provider = integer entries to enforce estimated daily admission budgets.

@@ -4,6 +4,12 @@ This file is the compact continuity record for ongoing development. Add an entry
 
 When resuming work, read this file and `TODO.md` first, then inspect only the relevant code and Git diff. Do not use this log as a substitute for source code or test results.
 
+### 2026-10-30 — Add budget admission, durable jobs and checkpoint resume
+
+- Status: implemented; 147 regression tests pass, with four opt-in Docker tests skipped locally. JavaScript syntax and Git whitespace checks pass.
+- Changed: added a transactional SQLite token ledger with daily/run admission checks and persistent reservations; checkpointed schema-validated model responses; added explicit resume without caching test results; persisted and serialized generation jobs with restart recovery and a single-server data-directory lock. The UI exposes resume, reused steps and reserved usage. Added Python 3.11/3.12 and real Docker GitHub Actions jobs.
+- Boundaries: token caps use estimates, not hard billing limits; only the generation-agent pipeline is metered. Live model and Windows smoke testing remain release checks. See `PHASE4_IMPLEMENTATION.md` for recovery behavior and remaining scope.
+
 ### 2026-10-30 — Harden correction cancellation and verification
 
 - Status: implemented; all 117 tests pass, including 31 new correction reliability cases. Frontend JavaScript syntax and Git whitespace checks pass.
@@ -31,7 +37,7 @@ Updated: 2026-10-30
 - Generation now selects provider/model independently for the supervisor, context, code generator, reviewer, and tester. Defaults are in `backend/src/workbench/ai_role_defaults.toml` and can be overridden with role-specific environment variables; optional local Ollama fallback is off by default.
 - The supervisor, context, generator, reviewer, and tester are model-calling roles in the approval-gated requirements-to-project-ZIP pipeline. The separate workspace plan-suggestion endpoint remains Ollama-backed.
 - Cloud credentials come from backend environment variables only; role settings require acknowledgement before any cloud run. Provider/model and approximate token usage are recorded per run and included in the generated report.
-- Rate-limit retries, optional role fallback, daily usage reporting and configurable per-provider cap values are implemented. Pre-call budget enforcement remains pending; configured caps are not yet a spending guarantee.
+- Rate-limit retries, optional role fallback, daily usage reporting, estimated budget admission, checkpoint resume and durable serial dispatch are implemented. Token estimates do not guarantee provider billing limits.
 - The current generation flow validates uploaded documents and source ZIP context, checks Python/JSON syntax without execution, and runs generated Python tests only in the isolated container described below.
 - Significant uncommitted changes were already present when this log was started. Their earlier history is not available in this session; check `git status` and `git diff` before changing or attributing them.
 - Earlier local validation recorded a built sandbox image and a passing restricted-container test. Docker and Ollama are unavailable in the Phase 3 development environment; its regression tests use fake agents and sandbox results.

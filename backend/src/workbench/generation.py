@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+from hashlib import sha256
 import json
 import logging
 import os
@@ -49,6 +50,8 @@ from workbench.sandbox import DockerTestSandbox, SandboxTestResult
 from workbench.correction import CorrectionController, protected_verification_changes
 from workbench.diagnostics import classify_failure
 from workbench.repair_models import RepairAttempt, finish_pending_repairs
+from workbench.budgets import BudgetExceededError, BudgetLedger, positive_setting
+from workbench.checkpoints import checkpoint_key, read_checkpoint, write_checkpoint
 
 
 MAX_REQUIREMENTS_FILES = 10
@@ -830,6 +833,7 @@ class GenerationService:
         self.ai_client_factory = ai_client_factory
         self.app_logger = app_logger
         self.sandbox = DockerTestSandbox(app_logger)
+        self.budgets = BudgetLedger(self.root)
         self._approval_lock = threading.Lock()
         self._state_lock = threading.RLock()
 
@@ -1040,7 +1044,7 @@ class GenerationService:
                 error=None,
             )
 
-    def retry(self, run_id: str) -> dict[str, Any]:
+    def retry(self, run_id: str, *, resume: bool = False) -> dict[str, Any]:
         with self._state_lock:
             state, run_dir = self._load(run_id)
             if state["status"] not in {"failed", "cancelled", "interrupted"}:
@@ -1052,6 +1056,8 @@ class GenerationService:
                 status="generating" if approved else "analyzing",
                 attempt_id=str(uuid.uuid4()),
                 stage=(
+                    "Resuming from validated model checkpoints; verification will run again."
+                    if resume else
                     "Retrying the approved plan from the start of generation."
                     if approved
                     else "Retrying supervisor analysis from the saved requirements."
@@ -1062,6 +1068,11 @@ class GenerationService:
                 verification_status=None,
                 repair_attempts=0,
                 runtime_repair_history=[],
+                resume_checkpoints=resume,
+                checkpoint_hits=0,
+                roles={role: {**settings, "actual_provider": settings["provider"],
+                              "actual_model": settings["model"], "fallback_used": False}
+                       for role, settings in state["roles"].items()},
                 error=None,
             )
 
@@ -1097,13 +1108,15 @@ class GenerationService:
                     removed += 1
         return removed
 
-    def recover_interrupted_runs(self) -> int:
+    def recover_interrupted_runs(self, skip_run_ids: set[str] | None = None) -> int:
         recovered = 0
         with self._state_lock:
             if not self.root.exists():
                 return recovered
             for run_dir in self.root.iterdir():
                 if not run_dir.is_dir() or run_dir.is_symlink():
+                    continue
+                if run_dir.name in (skip_run_ids or set()):
                     continue
                 try:
                     state, _ = self._load(run_dir.name)
@@ -1439,11 +1452,12 @@ class GenerationService:
         fixed_client: PlanSuggestionGenerator | None,
     ) -> dict[str, object]:
         settings = state["roles"][role] if state is not None else None
+        worker_attempt = state["attempt_id"] if state is not None else None
         try:
             client = fixed_client or (
                 self._client_for_role(state, role) if state is not None else self.ai_client
             )
-            response = client.generate_json(system_prompt, user_prompt)
+            response = self._generate_with_budget(client, system_prompt, user_prompt, role, state, run_dir)
         except AIResponseError:
             raise
         except AIServiceUnavailableError as error:
@@ -1459,6 +1473,7 @@ class GenerationService:
                     raise
                 raise AIServiceUnavailableError(f"{role}: {error}") from None
             model = fallback_ollama_model()
+            self._require_worker_active(state["id"], worker_attempt, state["status"])
             try:
                 fallback_client = self.ai_client_factory("ollama", model)
             except AIServiceUnavailableError as fallback_error:
@@ -1469,10 +1484,11 @@ class GenerationService:
             settings["actual_model"] = model
             settings["fallback_used"] = True
             state["roles"][role] = settings
-            state = self._update(run_dir, state, roles=state["roles"])
+            self._update(run_dir, state, expected_attempt_id=worker_attempt, roles=state["roles"])
+            self._require_worker_active(state["id"], worker_attempt, state["status"])
             client = fallback_client
             try:
-                response = client.generate_json(system_prompt, user_prompt)
+                response = self._generate_with_budget(client, system_prompt, user_prompt, role, state, run_dir)
             except AIServiceUnavailableError as fallback_error:
                 raise AIServiceUnavailableError(
                     f"{role}: local Ollama fallback failed. {fallback_error}"
@@ -1481,25 +1497,44 @@ class GenerationService:
         response = _redact_persisted_value(response)
         if not isinstance(response, dict):
             raise AIResponseError("The selected AI provider did not return a JSON object.")
-        if state is not None and run_dir is not None:
-            usage = getattr(client, "last_usage", None)
-            if not isinstance(usage, dict):
-                usage = {
-                    "input_tokens": max(1, (len(system_prompt) + len(user_prompt) + 3) // 4),
-                    "output_tokens": max(
-                        1,
-                        (len(json.dumps(response, ensure_ascii=False)) + 3) // 4,
-                    ),
-                }
-            self._record_usage(
-                state,
-                run_dir,
-                role,
-                settings["actual_provider"],
-                settings["actual_model"],
-                usage,
-            )
         return response
+
+    def _generate_with_budget(
+        self, client: PlanSuggestionGenerator, system_prompt: str, user_prompt: str,
+        role: str, state: dict[str, Any] | None, run_dir: Path | None,
+    ) -> dict[str, object]:
+        if state is None or run_dir is None:
+            return client.generate_json(system_prompt, user_prompt)
+        self._require_worker_active(state["id"], state["attempt_id"], state["status"])
+        settings = state["roles"][role]
+        provider = settings["actual_provider"]
+        input_estimate = max(1, (len(system_prompt) + len(user_prompt) + 3) // 4)
+        allowance = positive_setting("WORKBENCH_RESPONSE_TOKEN_ALLOWANCE", 4096)
+        assert allowance is not None
+        reservation = self.budgets.reserve(
+            state["id"], provider, input_estimate + allowance,
+            daily_token_caps().get(provider), positive_setting("WORKBENCH_RUN_TOKEN_CAP"),
+        )
+        # Clear stale metadata, including when the provider fails to parse JSON.
+        try:
+            client.last_usage = None
+        except (AttributeError, TypeError):
+            pass
+        response = None
+        try:
+            response = client.generate_json(system_prompt, user_prompt)
+            return response
+        finally:
+            usage = getattr(client, "last_usage", None)
+            if not (isinstance(usage, dict) and all(
+                isinstance(usage.get(key), int) and not isinstance(usage.get(key), bool)
+                and usage[key] >= 0 for key in ("input_tokens", "output_tokens")
+            ) and usage["input_tokens"] + usage["output_tokens"] > 0):
+                usage = {"input_tokens": input_estimate,
+                         "output_tokens": max(1, (len(json.dumps(response, ensure_ascii=False)) + 3) // 4)
+                         if response is not None else allowance}
+            self.budgets.settle(reservation, usage["input_tokens"] + usage["output_tokens"])
+            self._record_usage(state, run_dir, role, provider, settings["actual_model"], usage)
 
     def _record_usage(
         self,
@@ -1513,7 +1548,15 @@ class GenerationService:
         input_tokens = max(0, int(usage.get("input_tokens", 0)))
         output_tokens = max(0, int(usage.get("output_tokens", 0)))
         total = input_tokens + output_tokens
-        current_usage = json.loads(json.dumps(state.get("token_usage", {})))
+        with self._state_lock:
+            current, _ = self._load(state["id"])
+            self._add_run_usage(state, current, run_dir, role, provider, model, input_tokens, output_tokens, total)
+
+    def _add_run_usage(
+        self, state: dict[str, Any], current: dict[str, Any], run_dir: Path,
+        role: str, provider: str, model: str, input_tokens: int, output_tokens: int, total: int,
+    ) -> None:
+        current_usage = json.loads(json.dumps(current.get("token_usage", {})))
         current_usage.setdefault("input_tokens", 0)
         current_usage.setdefault("output_tokens", 0)
         current_usage.setdefault("total_tokens", 0)
@@ -1540,45 +1583,16 @@ class GenerationService:
         role_usage["model"] = model
         role_usage["fallback_used"] = bool(state["roles"][role]["fallback_used"])
 
-        updated_state = self._update(run_dir, state, token_usage=current_usage)
-        state.update(updated_state)
-        self._record_daily_usage(provider, total)
-
-    def _record_daily_usage(self, provider: str, tokens: int) -> None:
-        with self._state_lock:
-            self.root.mkdir(parents=True, exist_ok=True)
-            path = self.root / "daily-usage.json"
-            today = datetime.now(UTC).date().isoformat()
-            if path.exists():
-                try:
-                    usage = json.loads(path.read_text(encoding="utf-8"))
-                except (UnicodeDecodeError, json.JSONDecodeError) as error:
-                    raise GenerationError("The daily token usage record is unreadable.") from error
-            else:
-                usage = {"date": today, "providers": {}}
-            if usage.get("date") != today:
-                usage = {"date": today, "providers": {}}
-            providers = usage.setdefault("providers", {})
-            providers[provider] = int(providers.get(provider, 0)) + tokens
-            temporary = path.with_suffix(".json.tmp")
-            temporary.write_text(json.dumps(usage, indent=2), encoding="utf-8")
-            os.replace(temporary, path)
+        updated_state = self._update(run_dir, current, token_usage=current_usage)
+        state["token_usage"] = updated_state["token_usage"]
 
     def _daily_usage_view(self) -> dict[str, Any]:
-        path = self.root / "daily-usage.json"
-        today = datetime.now(UTC).date().isoformat()
-        if not path.exists():
-            usage = {}
-        else:
-            try:
-                saved = json.loads(path.read_text(encoding="utf-8"))
-            except (UnicodeDecodeError, json.JSONDecodeError) as error:
-                raise GenerationError("The daily token usage record is unreadable.") from error
-            usage = saved.get("providers", {}) if saved.get("date") == today else {}
+        usage = self.budgets.totals()
         caps = daily_token_caps()
         return {
             provider: {
-                "tokens": int(usage.get(provider, 0)),
+                "tokens": usage.get(provider, {}).get("tokens", 0),
+                "reserved_tokens": usage.get(provider, {}).get("reserved_tokens", 0),
                 "cap": caps.get(provider),
             }
             for provider in ("ollama", "gemini", "groq", "openrouter")
@@ -1595,6 +1609,41 @@ class GenerationService:
         state: dict[str, Any] | None = None,
         run_dir: Path | None = None,
     ) -> Any:
+        key = None
+        worker_attempt = state["attempt_id"] if state is not None else None
+        if state is not None and run_dir is not None and ai_client is None:
+            self._require_worker_active(state["id"], worker_attempt, state["status"])
+            selected = state["roles"][role]
+            key = checkpoint_key(system_prompt, user_prompt, role, response_type.model_json_schema(), {
+                **selected, "fallback_model": fallback_ollama_model() if selected["fallback_to_ollama"] else None,
+            })
+            if state.get("resume_checkpoints"):
+                try:
+                    cached = read_checkpoint(run_dir, key)
+                    if cached is not None:
+                        output = response_type.model_validate(cached["response"])
+                        routing = cached["routing"]
+                        fallback = routing.get("fallback_used")
+                        if not isinstance(fallback, bool):
+                            raise ValueError("Invalid checkpoint fallback.")
+                        expected_provider = "ollama" if fallback else selected["provider"]
+                        expected_model = fallback_ollama_model() if fallback else selected["model"]
+                        if (routing.get("actual_provider") != expected_provider
+                                or routing.get("actual_model") != expected_model
+                                or (fallback and not selected["fallback_to_ollama"])):
+                            raise ValueError("Invalid checkpoint routing.")
+                        state["roles"][role].update(routing)
+                        with self._state_lock:
+                            self._require_worker_active(state["id"], worker_attempt, state["status"])
+                            current, _ = self._load(state["id"])
+                            updated = self._update(
+                                run_dir, state, expected_attempt_id=worker_attempt,
+                                roles=state["roles"], checkpoint_hits=current.get("checkpoint_hits", 0) + 1,
+                            )
+                            state["checkpoint_hits"] = updated["checkpoint_hits"]
+                        return output
+                except (OSError, ValueError, KeyError, TypeError) as error:
+                    raise GenerationError("A saved model checkpoint is invalid. Retry from the start instead of resuming.") from error
         response = self._ask_role_json(
             system_prompt,
             user_prompt,
@@ -1604,7 +1653,7 @@ class GenerationService:
             fixed_client=ai_client,
         )
         try:
-            return response_type.model_validate(response)
+            output = response_type.model_validate(response)
         except ValidationError as first_error:
             correction_prompt = (
                 f"{user_prompt}\n\nYour previous JSON object failed schema validation. Correct it using "
@@ -1624,13 +1673,18 @@ class GenerationService:
                     run_dir=run_dir,
                     fixed_client=ai_client,
                 )
-                return response_type.model_validate(corrected_response)
+                output = response_type.model_validate(corrected_response)
             except (AIResponseError, AIServiceUnavailableError):
                 raise
             except ValidationError as error:
                 raise AIResponseError(
                     f"An AI agent returned invalid {response_type.__name__} data after one correction attempt."
                 ) from error
+        if key is not None:
+            with self._state_lock:
+                self._require_worker_active(state["id"], worker_attempt, state["status"])
+                write_checkpoint(run_dir, key, _redact_persisted_value(output.model_dump(mode="json")), state["roles"][role])
+        return output
 
     @staticmethod
     def _validate_code_files(files: list[CodeFile]) -> dict[str, str]:
@@ -1661,7 +1715,8 @@ class GenerationService:
             excerpt = content[: min(6_000, remaining)]
             remaining -= len(excerpt)
             truncated = truncated or len(excerpt) < len(content)
-            serialized_files.append({"path": path, "content": excerpt})
+            serialized_files.append({"path": path, "content": excerpt,
+                                     "sha256": sha256(content.encode("utf-8")).hexdigest()})
         if truncated:
             serialized_files.append(
                 {"path": "[review note]", "content": "Generated source excerpts are truncated to fit the local model context."}
@@ -1885,7 +1940,7 @@ class GenerationService:
                 return
             if current.get("attempt_id") != expected_attempt_id:
                 return
-            if isinstance(error, (AIResponseError, AIServiceUnavailableError, GenerationError)):
+            if isinstance(error, (AIResponseError, AIServiceUnavailableError, GenerationError, BudgetExceededError)):
                 safe_message = str(error)
             else:
                 safe_message = "Generation failed due to an unexpected internal error."
