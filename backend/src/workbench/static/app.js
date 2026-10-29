@@ -286,7 +286,7 @@ function updateRunView(run) {
   repairList.replaceChildren();
   for (const repair of repairs) {
     const item = document.createElement("li");
-    item.textContent = `Attempt ${repair.attempt}: ${repair.category} — ${repair.outcome}; test: ${repair.test_status}; changed: ${(repair.modified_files || []).join(", ") || "none"}`;
+    item.textContent = `Attempt ${repair.attempt}: ${repair.category} — ${repair.outcome}; test: ${repair.test_status}; changed: ${(repair.modified_files || []).join(", ") || "none"}. ${repair.error || repair.summary || ""}`;
     repairList.append(item);
   }
 

@@ -46,9 +46,9 @@ from workbench.ai_providers import (
     validate_model_name,
 )
 from workbench.sandbox import DockerTestSandbox, SandboxTestResult
-from workbench.correction import CorrectionController
+from workbench.correction import CorrectionController, protected_verification_changes
 from workbench.diagnostics import classify_failure
-from workbench.repair_models import RepairAttempt
+from workbench.repair_models import RepairAttempt, finish_pending_repairs
 
 
 MAX_REQUIREMENTS_FILES = 10
@@ -1059,6 +1059,9 @@ class GenerationService:
                 review=None,
                 test_report=None,
                 artifact=None,
+                verification_status=None,
+                repair_attempts=0,
+                runtime_repair_history=[],
                 error=None,
             )
 
@@ -1243,11 +1246,14 @@ class GenerationService:
                     role="code_generator", state=state, run_dir=run_dir,
                 )
                 self._require_worker_active(run_id, worker_attempt, "generating")
-                files = self._validate_code_files(code.files)
+                candidate = self._validate_code_files(code.files)
                 packaging_profile, packaging_checks = _apply_packaging_template(
-                    plan.deployment_target, files,
+                    plan.deployment_target, candidate,
                     application_id=str(uuid.uuid5(uuid.UUID(run_id), "inno-setup-app-id")),
                 )
+                if protected_verification_changes(files, candidate):
+                    raise GenerationError("Review repair attempted to alter protected tests or verification configuration.")
+                files = candidate
                 review = self._ask_agent(
                     REVIEW_PROMPT, self._review_prompt(plan, files), ReviewOutput,
                     role="reviewer", state=state, run_dir=run_dir,
@@ -1280,15 +1286,13 @@ class GenerationService:
             # repaired candidate after review and the complete supported test run.
             controller = CorrectionController()
             runtime_history: list[dict[str, Any]] = []
-            original_test_files = {p: c for p, c in files.items()
-                                   if p.startswith("tests/") or p.startswith("test_")}
             while True:
                 self._require_worker_active(run_id, worker_attempt, "generating")
                 try:
                     static_results = self._run_safe_checks(files)
                     sandbox_tests = self.sandbox.run_python_tests(
                         files,
-                        cancelled=lambda: self._is_worker_active(run_id, worker_attempt, "generating"),
+                        cancelled=lambda: not self._is_worker_active(run_id, worker_attempt, "generating"),
                     )
                     failure_status = sandbox_tests.status
                     failure_output = sandbox_tests.output
@@ -1299,6 +1303,15 @@ class GenerationService:
                     failure_status = "failed"
                     failure_output = str(error)
                     failure_summary = str(error)
+                self._require_worker_active(run_id, worker_attempt, "generating")
+                if runtime_history:
+                    runtime_history[-1]["outcome"] = {
+                        "passed": "verified", "not_run": "unverified",
+                        "failed": "verification_failed", "timed_out": "timed_out",
+                    }[failure_status]
+                    runtime_history[-1]["test_status"] = failure_status
+                    state = self._update(run_dir, state, expected_attempt_id=worker_attempt,
+                                         runtime_repair_history=runtime_history)
                 if failure_status in {"passed", "not_run"}:
                     break
                 diagnostic = classify_failure(failure_status, failure_output, failure_summary)
@@ -1308,6 +1321,11 @@ class GenerationService:
                         f"Release blocked: verification {failure_status} ({diagnostic.category}): "
                         f"{diagnostic.summary[:300]}"
                     )
+                runtime_history.append(RepairAttempt(
+                    attempt=attempt + 1, category=diagnostic.category,
+                    fingerprint=diagnostic.fingerprint, outcome="generating",
+                    test_status="not_run", summary=diagnostic.summary,
+                ).model_dump())
                 state = self._update(
                     run_dir, state, expected_attempt_id=worker_attempt,
                     stage=f"Runtime repair attempt {attempt + 1}/{controller.max_attempts}: {diagnostic.category}.",
@@ -1327,16 +1345,19 @@ class GenerationService:
                 )
                 self._require_worker_active(run_id, worker_attempt, "generating")
                 candidate = self._validate_code_files(repaired.files)
-                if any(candidate.get(p) != c for p, c in original_test_files.items()):
-                    raise GenerationError("Runtime repair attempted to alter or remove protected tests.")
-                changed = sorted(p for p in set(files) | set(candidate)
-                                 if files.get(p) != candidate.get(p))
-                if not changed:
-                    raise GenerationError("Release blocked: sandbox tests failed; runtime repair made no source changes.")
                 candidate_profile, candidate_checks = _apply_packaging_template(
                     plan.deployment_target, candidate,
                     application_id=str(uuid.uuid5(uuid.UUID(run_id), "inno-setup-app-id")),
                 )
+                changed = sorted(p for p in set(files) | set(candidate)
+                                 if files.get(p) != candidate.get(p))
+                runtime_history[-1]["modified_files"] = changed
+                state = self._update(run_dir, state, expected_attempt_id=worker_attempt,
+                                     runtime_repair_history=runtime_history)
+                if protected_verification_changes(files, candidate):
+                    raise GenerationError("Runtime repair attempted to alter or remove protected tests or verification configuration.")
+                if not changed:
+                    raise GenerationError("Release blocked: sandbox tests failed; runtime repair made no source changes.")
                 candidate_review = self._ask_agent(
                     REVIEW_PROMPT, self._review_prompt(plan, candidate), ReviewOutput,
                     role="reviewer", state=state, run_dir=run_dir,
@@ -1344,12 +1365,7 @@ class GenerationService:
                 self._require_worker_active(run_id, worker_attempt, "generating")
                 if any(f.severity in {"critical", "high"} for f in candidate_review.findings):
                     raise GenerationError("Runtime repair rejected: independent review found critical/high issues.")
-                runtime_history.append(RepairAttempt(
-                    attempt=attempt + 1, category=diagnostic.category,
-                    fingerprint=diagnostic.fingerprint, outcome="candidate_pending_verification",
-                    modified_files=changed, test_status=failure_status,
-                    summary=diagnostic.summary,
-                ).model_dump())
+                runtime_history[-1]["outcome"] = "candidate_pending_verification"
                 state = self._update(run_dir, state, expected_attempt_id=worker_attempt,
                                      runtime_repair_history=runtime_history)
                 files, review, code = candidate, candidate_review, repaired
@@ -1358,11 +1374,6 @@ class GenerationService:
                 "check": "Generated Python tests in isolated container",
                 "result": sandbox_tests.summary,
             })
-            if runtime_history:
-                runtime_history[-1]["outcome"] = "verified" if sandbox_tests.status == "passed" else "unverified"
-                runtime_history[-1]["test_status"] = sandbox_tests.status
-                state = self._update(run_dir, state, expected_attempt_id=worker_attempt,
-                                     runtime_repair_history=runtime_history)
             verification_status = (
                 "verified" if sandbox_tests.status == "passed" else "unverified"
             )
@@ -1849,6 +1860,13 @@ class GenerationService:
             current, _ = self._load(state["id"])
             if expected_attempt_id is not None and current.get("attempt_id") != expected_attempt_id:
                 return current
+            terminal_status = changes.get("status")
+            if terminal_status in {"failed", "cancelled", "interrupted"}:
+                history = changes.get("runtime_repair_history", current.get("runtime_repair_history", []))
+                changes["runtime_repair_history"] = finish_pending_repairs(
+                    history, "rejected" if terminal_status == "failed" else terminal_status,
+                    changes.get("error"),
+                )
             updated = {**current, **changes, "updated_at": datetime.now(UTC).isoformat()}
             self._write_state(run_dir, updated)
             return updated

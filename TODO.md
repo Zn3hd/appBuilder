@@ -32,5 +32,11 @@
 
 ## Next
 
+- [x] Add bounded independent-review repair and runtime correction loops (Phases 1–2).
+- [x] Correct sandbox cancellation, protect verification files during repairs, and persist terminal correction outcomes (Phase 3).
+- [ ] Verify the correction loop with live local Ollama and Docker, including cancellation and one intentionally failing Python test.
+- [ ] Add provider budget preflight before agent calls.
+- [ ] Add durable stage checkpoints and resumable worker execution.
+
 - [ ] Configure cloud provider credentials locally and verify the selected model identifiers against each provider before making a live cloud run.
 - [ ] Set account-specific daily token caps in `ai_role_defaults.toml` or the documented environment variables, then review usage estimates during local testing.

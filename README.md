@@ -2,6 +2,10 @@
 
 Local-first AI workbench for turning software requirements into a reviewed project ZIP. Upload detailed documents, optionally include an existing source ZIP as read-only context, approve the supervisor's plan, and let local AI agents generate, review, and prepare a verification report.
 
+Bounded self-correction and release gates are documented in
+[Phase 2](PHASE2_IMPLEMENTATION.md). [Phase 3](PHASE3_IMPLEMENTATION.md) fixes
+sandbox cancellation, protects tests during repairs and records repair outcomes.
+
 ## Requirements
 
 - Python 3.11 or newer

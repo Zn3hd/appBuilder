@@ -9,3 +9,14 @@ class RepairAttempt(BaseModel):
     modified_files: list[str] = Field(default_factory=list)
     test_status: str
     summary: str
+    error: str | None = None
+
+
+def finish_pending_repairs(history: list[dict], outcome: str, error: str | None = None) -> list[dict]:
+    """Finalize in-flight audit records without mutating earlier snapshots."""
+    return [
+        {**item, "outcome": outcome, "error": error}
+        if item.get("outcome") in {"generating", "candidate_pending_verification"}
+        else dict(item)
+        for item in history
+    ]
