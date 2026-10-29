@@ -280,6 +280,16 @@ function updateRunView(run) {
   byId("run-ai-provider").textContent = "Provider/model choices are saved per role; token counts are approximate.";
   renderRunUsage(run);
   byId("run-stage").textContent = run.stage || "";
+  const repairs = run.runtime_repair_history || [];
+  byId("runtime-repair-panel").hidden = repairs.length === 0;
+  const repairList = byId("runtime-repair-list");
+  repairList.replaceChildren();
+  for (const repair of repairs) {
+    const item = document.createElement("li");
+    item.textContent = `Attempt ${repair.attempt}: ${repair.category} — ${repair.outcome}; test: ${repair.test_status}; changed: ${(repair.modified_files || []).join(", ") || "none"}`;
+    repairList.append(item);
+  }
+
   byId("run-panel").hidden = false;
   const active = run.status === "analyzing" || run.status === "generating";
   byId("cancel-run").hidden = !active;
@@ -319,7 +329,9 @@ async function pollRun(runId) {
     } else {
       stopPolling();
       if (run.status === "awaiting_approval") reportNotice("Review the detailed plan and acceptance criteria before approving.");
-      if (run.status === "complete") reportNotice("The ZIP is ready. Check the report for the isolated Python test result.");
+      if (run.status === "complete") reportNotice(run.verification_status === "verified"
+        ? "Verified ZIP is ready. Review the test results before deployment."
+        : "UNVERIFIED ZIP is ready: sandbox tests were not run. Do not deploy without testing.");
     }
   } catch (error) {
     reportError(error);
