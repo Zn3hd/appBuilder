@@ -267,7 +267,7 @@ function renderRunUsage(run) {
   for (const [provider, value] of Object.entries(run.daily_usage || {})) {
     const line = document.createElement("div");
     const cap = value.cap === null || value.cap === undefined ? "cap not configured" : `of ${value.cap} daily tokens`;
-    line.textContent = `${provider}: ${value.tokens} estimated tokens today ${cap}.`;
+    line.textContent = `${provider}: ${value.tokens} estimated tokens today ${cap}; ${value.reserved_tokens || 0} reserved for calls in progress.`;
     container.append(line);
   }
 }
@@ -279,11 +279,22 @@ function updateRunView(run) {
   byId("run-status").textContent = run.status.replaceAll("_", " ");
   byId("run-ai-provider").textContent = "Provider/model choices are saved per role; token counts are approximate.";
   renderRunUsage(run);
-  byId("run-stage").textContent = run.stage || "";
+  byId("run-stage").textContent = `${run.stage || ""}${run.checkpoint_hits ? ` Reused ${run.checkpoint_hits} saved steps.` : ""}`;
+  const repairs = run.runtime_repair_history || [];
+  byId("runtime-repair-panel").hidden = repairs.length === 0;
+  const repairList = byId("runtime-repair-list");
+  repairList.replaceChildren();
+  for (const repair of repairs) {
+    const item = document.createElement("li");
+    item.textContent = `Attempt ${repair.attempt}: ${repair.category} — ${repair.outcome}; test: ${repair.test_status}; changed: ${(repair.modified_files || []).join(", ") || "none"}. ${repair.error || repair.summary || ""}`;
+    repairList.append(item);
+  }
+
   byId("run-panel").hidden = false;
   const active = run.status === "analyzing" || run.status === "generating";
   byId("cancel-run").hidden = !active;
   byId("retry-run").hidden = !["failed", "cancelled", "interrupted"].includes(run.status);
+  byId("resume-run").hidden = !["failed", "cancelled", "interrupted"].includes(run.status);
   byId("delete-run").hidden = active;
   if (run.status === "awaiting_approval" && run.plan) {
     renderPlan(run.plan);
@@ -300,7 +311,7 @@ function updateRunView(run) {
     byId("result-panel").hidden = true;
     reportNotice(run.status === "cancelled"
       ? "This run was cancelled. You can retry it from its saved inputs."
-      : "This run was interrupted by a backend restart. Retry it from its saved inputs.");
+      : "This run was interrupted by a backend restart. Resume saved progress or retry from the start.");
     stopPolling();
   }
 }
@@ -319,7 +330,9 @@ async function pollRun(runId) {
     } else {
       stopPolling();
       if (run.status === "awaiting_approval") reportNotice("Review the detailed plan and acceptance criteria before approving.");
-      if (run.status === "complete") reportNotice("The ZIP is ready. Check the report for the isolated Python test result.");
+      if (run.status === "complete") reportNotice(run.verification_status === "verified"
+        ? "Verified ZIP is ready. Review the test results before deployment."
+        : "UNVERIFIED ZIP is ready: sandbox tests were not run. Do not deploy without testing.");
     }
   } catch (error) {
     reportError(error);
@@ -425,12 +438,12 @@ byId("cancel-run").addEventListener("click", async () => {
   }
 });
 
-byId("retry-run").addEventListener("click", async () => {
+async function restartRun(action, buttonId) {
   clearMessages();
-  const button = byId("retry-run");
-  setBusy(button, true, "Retrying…");
+  const button = byId(buttonId);
+  setBusy(button, true, action === "resume" ? "Resuming…" : "Retrying…");
   try {
-    const run = await api(`/api/generation/runs/${encodeURIComponent(state.run.id)}/retry`, { method: "POST" });
+    const run = await api(`/api/generation/runs/${encodeURIComponent(state.run.id)}/${action}`, { method: "POST" });
     updateRunView(run);
     state.pollTimer = setTimeout(() => pollRun(run.id), 500);
   } catch (error) {
@@ -438,7 +451,10 @@ byId("retry-run").addEventListener("click", async () => {
   } finally {
     setBusy(button, false);
   }
-});
+}
+
+byId("retry-run").addEventListener("click", () => restartRun("retry", "retry-run"));
+byId("resume-run").addEventListener("click", () => restartRun("resume", "resume-run"));
 
 byId("delete-run").addEventListener("click", async () => {
   if (!state.run || !window.confirm("Delete this saved generation run and its files?")) return;
