@@ -4,6 +4,7 @@ import logging
 from pathlib import Path
 from logging.handlers import RotatingFileHandler
 from time import perf_counter
+import threading
 
 from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, Query, Response, UploadFile, status
 from fastapi.responses import FileResponse, JSONResponse
@@ -32,6 +33,7 @@ from workbench.generation import (
     GenerationNotFoundError,
     GenerationService,
 )
+from workbench.jobs import DataDirectoryLock, JobQueue
 from workbench.schemas import (
     AIStatusResponse,
     HealthResponse,
@@ -71,28 +73,42 @@ def create_app(
         app_logger,
         ai_client_factory=ai_client_factory,
     )
+    job_queue = JobQueue(generation_service)
+    directory_lock = DataDirectoryLock(generation_service.root)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
-        store.initialize()
-        log_handler = RotatingFileHandler(
-            store.data_dir / "app.log",
-            maxBytes=2_000_000,
-            backupCount=3,
-            encoding="utf-8",
-        )
-        log_handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
-        app_logger.addHandler(log_handler)
-        app_logger.info("Application started.")
+        directory_lock.acquire()
+        log_handler = None
         try:
-            recovered_runs = generation_service.recover_interrupted_runs()
+            store.initialize()
+            log_handler = RotatingFileHandler(
+                store.data_dir / "app.log", maxBytes=2_000_000,
+                backupCount=3, encoding="utf-8",
+            )
+            log_handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+            app_logger.addHandler(log_handler)
+            app_logger.info("Application started.")
+            pending = job_queue.recover()
+            recovered_runs = generation_service.recover_interrupted_runs(skip_run_ids=pending)
             if recovered_runs:
                 app_logger.info("Recovered interrupted generation runs=%s", recovered_runs)
+            job_queue.start()
+            startup_worker = threading.Thread(target=job_queue.run_pending, daemon=True,
+                                              name="workbench-recovered-jobs")
+            startup_worker.start()
             yield
         finally:
-            app_logger.info("Application stopped.")
-            app_logger.removeHandler(log_handler)
-            log_handler.close()
+            try:
+                job_queue.stop()
+                pending = job_queue.recover()
+                generation_service.recover_interrupted_runs(skip_run_ids=pending)
+                app_logger.info("Application stopped.")
+            finally:
+                if log_handler is not None:
+                    app_logger.removeHandler(log_handler)
+                    log_handler.close()
+                directory_lock.release()
 
     app = FastAPI(
         title="AI Workbench API",
@@ -104,6 +120,8 @@ def create_app(
     app.mount("/static", StaticFiles(directory=static_dir), name="static")
     app.state.workspace_store = store
     app.state.ai_client = plan_suggestion_generator
+    app.state.generation_service = generation_service
+    app.state.job_queue = job_queue
 
     @app.middleware("http")
     async def log_requests(request, call_next):
@@ -250,7 +268,8 @@ def create_app(
             )
         except GenerationError as error:
             raise HTTPException(status_code=422, detail=str(error)) from error
-        background_tasks.add_task(generation_service.analyze, run_id, generation_service.get_attempt_id(run_id))
+        job_queue.enqueue(run_id, "analyze")
+        background_tasks.add_task(job_queue.run_pending)
         return generation_service.get_run(run_id)
 
     @app.get("/api/generation/runs/{run_id}", tags=["generation"])
@@ -272,13 +291,14 @@ def create_app(
                 request.plan if request is not None else None,
                 request.acknowledge_questions if request is not None else False,
             )
+            job_queue.enqueue(run_id, "generate")
         except GenerationNotFoundError as error:
             raise HTTPException(status_code=404, detail=str(error)) from error
         except GenerationConflictError as error:
             raise HTTPException(status_code=409, detail=str(error)) from error
         except GenerationError as error:
             raise HTTPException(status_code=422, detail=str(error)) from error
-        background_tasks.add_task(generation_service.generate, run_id, generation_service.get_attempt_id(run_id))
+        background_tasks.add_task(job_queue.run_pending)
         return generation_service.get_run(run_id)
 
     @app.post("/api/generation/runs/{run_id}/cancel", tags=["generation"])
@@ -293,13 +313,17 @@ def create_app(
 
     @app.post("/api/generation/runs/{run_id}/retry", status_code=status.HTTP_202_ACCEPTED, tags=["generation"])
     def retry_generation_run(run_id: str, background_tasks: BackgroundTasks) -> dict[str, object]:
+        return restart_generation_run(run_id, background_tasks, resume=False)
+
+    @app.post("/api/generation/runs/{run_id}/resume", status_code=status.HTTP_202_ACCEPTED, tags=["generation"])
+    def resume_generation_run(run_id: str, background_tasks: BackgroundTasks) -> dict[str, object]:
+        return restart_generation_run(run_id, background_tasks, resume=True)
+
+    def restart_generation_run(run_id: str, background_tasks: BackgroundTasks, resume: bool) -> dict[str, object]:
         try:
-            run = generation_service.retry(run_id)
-            attempt_id = generation_service.get_attempt_id(run_id)
-            if run["status"] == "generating":
-                background_tasks.add_task(generation_service.generate, run_id, attempt_id)
-            else:
-                background_tasks.add_task(generation_service.analyze, run_id, attempt_id)
+            run = generation_service.retry(run_id, resume=resume)
+            job_queue.enqueue(run_id, "generate" if run["status"] == "generating" else "analyze")
+            background_tasks.add_task(job_queue.run_pending)
             return generation_service.get_run(run_id)
         except GenerationNotFoundError as error:
             raise HTTPException(status_code=404, detail=str(error)) from error

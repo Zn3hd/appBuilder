@@ -1,5 +1,8 @@
 # Phase 3 — correction reliability
 
+Subsequent budget, checkpoint and queue work is documented in
+[PHASE4_IMPLEMENTATION.md](PHASE4_IMPLEMENTATION.md).
+
 Builds on Phase 2 while preserving the five agent roles, existing providers,
 approval flow, FastAPI routes and Docker execution boundary.
 

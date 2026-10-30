@@ -5,6 +5,7 @@ Local-first AI workbench for turning software requirements into a reviewed proje
 Bounded self-correction and release gates are documented in
 [Phase 2](PHASE2_IMPLEMENTATION.md). [Phase 3](PHASE3_IMPLEMENTATION.md) fixes
 sandbox cancellation, protects tests during repairs and records repair outcomes.
+[Phase 4](PHASE4_IMPLEMENTATION.md) adds budget admission, durable jobs and checkpoint resume.
 
 ## Requirements
 
@@ -47,7 +48,9 @@ Before a run containing any cloud role can start, acknowledge the visible disclo
 
 HTTP 429/rate-limit responses are retried up to three total attempts with exponential delays of one and two seconds. If a rate limit remains, the run reports “rate limit reached, try again later or switch provider.” When a role’s optional fallback is enabled, provider unavailability or exhausted rate limits switch that role to local Ollama; the selected and actual provider/model are recorded in the run and report.
 
-Run and daily provider usage is approximate. Provider token counts are used when returned; otherwise estimates use prompt/response character counts. To display progress against account-specific limits, configure daily token caps in `[daily_token_caps]` in the TOML file or with `WORKBENCH_<PROVIDER>_DAILY_TOKEN_CAP` (for example `WORKBENCH_GROQ_DAILY_TOKEN_CAP=100000`). No provider cap is assumed or enforced when one is not configured; usage is stored locally and daily totals roll over on the UTC date.
+Run and daily provider usage is approximate. Configure daily token caps in `[daily_token_caps]` or `WORKBENCH_<PROVIDER>_DAILY_TOKEN_CAP` (for example `WORKBENCH_GROQ_DAILY_TOKEN_CAP=100000`). Generation-agent calls reserve an estimated prompt plus `WORKBENCH_RESPONSE_TOKEN_ALLOWANCE` (default 4096 output tokens) before inference and stop if that would exceed the cap. `WORKBENCH_RUN_TOKEN_CAP` optionally limits the entire run across providers, retries and resumes. No cap is assumed when unconfigured. Reservations and usage persist locally; daily totals use UTC. Actual responses can exceed estimates, so these controls do not replace provider-side spending limits. See [Phase 4](PHASE4_IMPLEMENTATION.md) for failure accounting and scope.
+
+Generation jobs are queued durably before execution. Waiting jobs restart automatically; interrupted active jobs offer **Resume saved progress** to reuse validated model responses or **Retry run** to regenerate. Resume always repeats code validation and test execution. Run one API server process per data directory (`--workers 1`); concurrent ownership is rejected.
 
 For cloud calls, install the corresponding optional LangChain integration via `python -m pip install -e ".[providers]"`. The local workspace plan-suggestion endpoint remains Ollama-backed and is separate from the five generation roles.
 
