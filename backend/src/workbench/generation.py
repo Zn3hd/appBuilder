@@ -15,6 +15,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from io import BytesIO
 from pathlib import Path, PurePosixPath
+from time import monotonic
 from typing import Any
 from xml.etree import ElementTree
 
@@ -52,6 +53,7 @@ from workbench.diagnostics import classify_failure
 from workbench.repair_models import RepairAttempt, finish_pending_repairs
 from workbench.budgets import BudgetExceededError, BudgetLedger, positive_setting
 from workbench.checkpoints import checkpoint_key, read_checkpoint, write_checkpoint
+from workbench.settings import positive_seconds
 
 
 MAX_REQUIREMENTS_FILES = 10
@@ -705,7 +707,7 @@ def _apply_packaging_template(
     return profile, checks
 
 
-def _ocr_pdf_text(filename: str, content: bytes) -> str:
+def _ocr_pdf_text(filename: str, content: bytes, page_texts: list[str] | None = None) -> str:
     if fitz is None or pytesseract is None or Image is None:
         raise GenerationError(
             f"{filename}: scanned PDF pages require OCR support. Install PyMuPDF, Pillow, and Tesseract OCR."
@@ -716,19 +718,43 @@ def _ocr_pdf_text(filename: str, content: bytes) -> str:
         raise GenerationError(f"{filename}: could not read this PDF document.") from error
     try:
         pages: list[str] = []
-        for page in document:
-            page_text = page.get_text("text").strip()
+        deadline = monotonic() + positive_seconds("AI_WORKBENCH_EXTRACTION_TIMEOUT_SECONDS", 120)
+        for index, page in enumerate(document):
+            if index >= 300 or monotonic() >= deadline:
+                raise GenerationError(f"{filename}: PDF extraction exceeded its page or time limit.")
+            page_text = page_texts[index].strip() if page_texts is not None else page.get_text("text").strip()
             if page_text:
                 pages.append(page_text)
                 continue
-            pixmap = page.get_pixmap(dpi=220)
+            # Bound memory before rendering a potentially enormous PDF page.
+            rect = getattr(page, "rect", None)
+            if rect is not None and (rect.width <= 0 or rect.height <= 0
+                    or (rect.width * 220 / 72 + 1) * (rect.height * 220 / 72 + 1) > 20_000_000):
+                raise GenerationError(f"{filename}: scanned PDF page {index + 1} exceeds the rendering limit.")
+            render_options = {"dpi": 220}
+            if hasattr(fitz, "csRGB"):
+                render_options.update(colorspace=fitz.csRGB, alpha=False)
+            pixmap = page.get_pixmap(**render_options)
+            if pixmap.width * pixmap.height > 20_000_000:
+                raise GenerationError(f"{filename}: scanned PDF page {index + 1} exceeds the rendering limit.")
             image = Image.frombytes("RGB", (pixmap.width, pixmap.height), pixmap.samples)
             try:
-                ocr_text = pytesseract.image_to_string(image, config="--psm 6")
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    raise GenerationError(f"{filename}: PDF extraction exceeded its time limit.")
+                ocr_text = pytesseract.image_to_string(image, config="--psm 6", timeout=min(30, remaining))
+            except GenerationError:
+                raise
             except Exception as error:  # pragma: no cover - depends on local OCR runtime availability
-                raise GenerationError(f"{filename}: OCR could not process a scanned PDF page.") from error
-            if ocr_text.strip():
-                pages.append(ocr_text.strip())
+                raise GenerationError(f"{filename}: OCR failed or timed out on page {index + 1}; requirements were not imported.") from error
+            finally:
+                if hasattr(image, "close"):
+                    image.close()
+            if not ocr_text.strip():
+                raise GenerationError(f"{filename}: OCR found no readable text on page {index + 1}; requirements may be missing.")
+            pages.append(ocr_text.strip())
+            if sum(map(len, pages)) > MAX_REQUIREMENTS_TEXT:
+                raise GenerationError(f"{filename}: extracted requirements exceed the 60,000-character limit.")
         text = "\n\n".join(pages)
     finally:
         document.close()
@@ -749,13 +775,21 @@ def _decode_requirement(filename: str, content: bytes) -> str:
             reader = PdfReader(BytesIO(content), strict=True)
             if len(reader.pages) > 300:
                 raise GenerationError(f"{filename}: PDF requirements documents may contain at most 300 pages.")
-            text = "\n".join(page.extract_text() or "" for page in reader.pages)
+            pages = []
+            deadline = monotonic() + positive_seconds("AI_WORKBENCH_EXTRACTION_TIMEOUT_SECONDS", 120)
+            for page in reader.pages:
+                if monotonic() >= deadline:
+                    raise GenerationError(f"{filename}: PDF extraction exceeded its time limit.")
+                pages.append(page.extract_text() or "")
+                if sum(map(len, pages)) > MAX_REQUIREMENTS_TEXT:
+                    raise GenerationError(f"{filename}: extracted requirements exceed the 60,000-character limit.")
+            text = "\n".join(pages)
         except GenerationError:
             raise
         except (PdfReadError, ValueError, OSError) as error:
             raise GenerationError(f"{filename}: could not read this PDF document.") from error
-        if not text.strip():
-            return _ocr_pdf_text(filename, content)
+        if any(not page.strip() for page in pages):
+            return _ocr_pdf_text(filename, content, pages)
         return text
     if suffix == ".docx":
         try:
@@ -845,16 +879,21 @@ class GenerationService:
         ai_provider: str | None = None,
         ai_model: str | None = None,
         role_settings: dict[str, dict[str, Any]] | None = None,
+        requirement_decoder: Callable[[str, bytes], str] | None = None,
     ) -> str:
         if not requirement_files or len(requirement_files) > MAX_REQUIREMENTS_FILES:
             raise GenerationError(f"Upload between 1 and {MAX_REQUIREMENTS_FILES} requirements documents.")
         if sum(len(data) for _, data in requirement_files) > MAX_REQUIREMENTS_TOTAL_BYTES:
             raise GenerationError("Requirements documents exceed the 30 MB total upload limit.")
+        decoded_requirements = []
+        decoder = requirement_decoder or _decode_requirement
         for filename, data in requirement_files:
             if len(data) > MAX_REQUIREMENT_BYTES:
                 raise GenerationError(f"{filename}: each requirements document must be 12 MB or smaller.")
-            if not _decode_requirement(filename, data).strip():
+            extracted = decoder(filename, data)
+            if not extracted.strip():
                 raise GenerationError(f"{filename}: the requirements document contains no readable text.")
+            decoded_requirements.append(extracted)
         if source_archive is not None and len(source_archive) > MAX_SOURCE_ZIP_BYTES:
             raise GenerationError("The optional source ZIP must be 25 MB or smaller.")
         deployment_target = redact_api_keys(deployment_target.strip())
@@ -915,11 +954,10 @@ class GenerationService:
 
         run_id = str(uuid.uuid4())
         run_dir = self.root / run_id
-        run_dir.mkdir(parents=True, exist_ok=False)
         combined_parts: list[str] = []
         for index, (filename, data) in enumerate(requirement_files, start=1):
             safe_name = redact_api_keys(Path(filename.replace("\\", "/")).name or f"requirements-{index}.txt")
-            extracted = redact_api_keys(_decode_requirement(safe_name, data))
+            extracted = redact_api_keys(decoded_requirements[index - 1])
             combined_parts.append(f"--- {safe_name} ---\n{extracted}")
         requirements_text = "\n\n".join(combined_parts)
         if len(requirements_text) < 100:
@@ -930,6 +968,7 @@ class GenerationService:
         if len(requirements_text) > MAX_REQUIREMENTS_TEXT:
             raise GenerationError("Extracted requirements exceed the 60,000-character limit.")
 
+        run_dir.mkdir(parents=True, exist_ok=False)
         self._write_state(
             run_dir,
             {
@@ -1857,6 +1896,12 @@ class GenerationService:
         os.replace(temporary, path)
 
     def _load(self, run_id: str) -> tuple[dict[str, Any], Path]:
+        # Windows readers deny replacement while their file handles are open.
+        # Serialize reads with atomic writes, including status polling.
+        with self._state_lock:
+            return self._load_state(run_id)
+
+    def _load_state(self, run_id: str) -> tuple[dict[str, Any], Path]:
         try:
             safe_id = str(uuid.UUID(run_id))
         except ValueError as error:

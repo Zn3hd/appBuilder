@@ -38,6 +38,7 @@
 - [x] Add provider budget preflight before generation-agent calls, with persistent reservations.
 - [x] Add validated model checkpoints, explicit resume and a durable serial job queue.
 - [x] Add Python 3.11/3.12 CI and opt-in real Docker regression coverage.
+- [x] Fix queue thread exhaustion, blocking upload parsing, browser-origin protection, provider timeouts, and mixed-PDF extraction; add audit regression coverage.
 - [ ] Verify GitHub Actions results and a Windows/Ollama smoke test before release.
 
 - [ ] Configure cloud provider credentials locally and verify the selected model identifiers against each provider before making a live cloud run.

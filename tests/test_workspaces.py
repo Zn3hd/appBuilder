@@ -1,3 +1,4 @@
+from helpers import wait_for_run
 import pytest
 import zipfile
 import json
@@ -473,6 +474,8 @@ def test_generation_plan_requires_approval_then_produces_safe_project_zip(tmp_pa
                 "cloud_acknowledged": "true",
             },
         )
+        if upload.status_code == 202:
+            wait_for_run(client, upload.json()["id"])
         assert upload.status_code == 202
         run_id = upload.json()["id"]
 
@@ -498,6 +501,8 @@ def test_generation_plan_requires_approval_then_produces_safe_project_zip(tmp_pa
             f"/api/generation/runs/{run_id}/approve",
             json={"acknowledge_questions": True},
         )
+        if approved.status_code == 202:
+            wait_for_run(client, approved.json()["id"])
         assert approved.status_code == 202
         completed = client.get(f"/api/generation/runs/{run_id}")
         assert completed.status_code == 200
@@ -588,6 +593,8 @@ def test_supported_packaging_profiles_end_to_end(tmp_path, target, profile, pack
             files=[("requirements", ("requirements.md", requirement_text.encode()))],
             data={"deployment_target": target, "cloud_acknowledged": "true"},
         )
+        if upload.status_code == 202:
+            wait_for_run(client, upload.json()["id"])
         assert upload.status_code == 202
         run_id = upload.json()["id"]
         plan = client.get(f"/api/generation/runs/{run_id}").json()["plan"]
@@ -597,6 +604,8 @@ def test_supported_packaging_profiles_end_to_end(tmp_path, target, profile, pack
             f"/api/generation/runs/{run_id}/approve",
             json={"acknowledge_questions": True},
         )
+        if approved.status_code == 202:
+            wait_for_run(client, approved.json()["id"])
         assert approved.status_code == 202
         completed = client.get(f"/api/generation/runs/{run_id}").json()
         assert completed["status"] == "complete", completed.get("error")
@@ -1035,12 +1044,16 @@ def test_run_usage_and_report_are_role_specific_and_never_expose_api_keys(tmp_pa
             ],
             data={"roles": json.dumps(roles)},
         )
+        if upload.status_code == 202:
+            wait_for_run(client, upload.json()["id"])
         assert upload.status_code == 202, upload.json()
         run_id = upload.json()["id"]
         approved = client.post(
             f"/api/generation/runs/{run_id}/approve",
             json={"acknowledge_questions": True},
         )
+        if approved.status_code == 202:
+            wait_for_run(client, approved.json()["id"])
         assert approved.status_code == 202
         run = client.get(f"/api/generation/runs/{run_id}").json()
         artifact = client.get(f"/api/generation/runs/{run_id}/artifact")
@@ -1091,6 +1104,8 @@ def test_failed_supervisor_run_is_visible_and_logged_without_document_text(tmp_p
             ],
             data={"deployment_target": "Local", "cloud_acknowledged": "true"},
         )
+        if upload.status_code == 202:
+            wait_for_run(client, upload.json()["id"])
         assert upload.status_code == 202
         run = client.get(f"/api/generation/runs/{upload.json()['id']}")
         assert run.status_code == 200
@@ -1128,15 +1143,21 @@ def test_generation_retry_resumes_analysis_and_approved_generation(tmp_path):
             files=[("requirements", ("requirements.txt", requirement.encode()))],
             data={"cloud_acknowledged": "true"},
         )
+        if upload.status_code == 202:
+            wait_for_run(client, upload.json()["id"])
         run_id = upload.json()["id"]
         approved = client.post(
             f"/api/generation/runs/{run_id}/approve",
             json={"acknowledge_questions": True},
         )
+        if approved.status_code == 202:
+            wait_for_run(client, approved.json()["id"])
         assert approved.status_code == 202
         assert client.get(f"/api/generation/runs/{run_id}").json()["status"] == "failed"
 
         retried = client.post(f"/api/generation/runs/{run_id}/retry")
+        if retried.status_code == 202:
+            wait_for_run(client, retried.json()["id"])
         assert retried.status_code == 202
         assert client.get(f"/api/generation/runs/{run_id}").json()["status"] == "complete"
 
@@ -1213,6 +1234,8 @@ def test_generation_restart_recovery_and_retention_cleanup(tmp_path):
         assert recovered.status_code == 200
         assert recovered.json()["status"] == "interrupted"
         retried = client.post(f"/api/generation/runs/{run_id}/retry")
+        if retried.status_code == 202:
+            wait_for_run(client, retried.json()["id"])
         assert retried.status_code == 202
         assert client.get(f"/api/generation/runs/{run_id}").json()["status"] == "awaiting_approval"
 

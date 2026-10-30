@@ -55,12 +55,42 @@ class JobQueue:
         self.path = service.root / "jobs.sqlite3"
         self._dispatch_lock = threading.RLock()
         self._stopping = threading.Event()
+        self._wake = threading.Event()
+        self._worker: threading.Thread | None = None
 
     def start(self):
+        if self._worker is not None and self._worker.is_alive():
+            raise RuntimeError("The generation dispatcher is already running.")
         self._stopping.clear()
+        self._wake.set()
+        self._worker = threading.Thread(target=self._serve, daemon=True, name="workbench-jobs")
+        self._worker.start()
 
     def stop(self):
         self._stopping.set()
+        self._wake.set()
+
+    def join(self):
+        if self._worker is not None:
+            self._worker.join()
+            self._worker = None
+
+    def notify(self):
+        self._wake.set()
+
+    def _serve(self):
+        while not self._stopping.is_set():
+            self._wake.wait()
+            self._wake.clear()
+            if self._stopping.is_set():
+                return
+            try:
+                self.run_pending()
+            except Exception:
+                self.service.app_logger.exception("Generation dispatcher failed; pending jobs will be retried.")
+                # Retry durable jobs after transient database/filesystem failures.
+                if not self._stopping.wait(1):
+                    self._wake.set()
 
     @contextmanager
     def connection(self):

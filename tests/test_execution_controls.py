@@ -1,3 +1,4 @@
+from helpers import wait_for_run
 """Budget admission, durable dispatch and checkpoint resume regression coverage."""
 from concurrent.futures import ThreadPoolExecutor
 import json
@@ -313,8 +314,12 @@ def test_stopped_queue_preserves_pending_work(tmp_path):
     queue.run_pending()
     assert queue.get(job)["status"] == "pending"
     queue.start()
-    queue.run_pending()
-    assert queue.get(job)["status"] == "done"
+    try:
+        queue.run_pending()
+        assert queue.get(job)["status"] == "done"
+    finally:
+        queue.stop()
+        queue.join()
 
 
 def test_second_server_cannot_own_same_data_directory(tmp_path):
@@ -341,6 +346,8 @@ def test_api_resume_dispatches_saved_work(tmp_path):
         service.generate(run_id)
         service.sandbox.run_python_tests = lambda files, cancelled=None: SandboxTestResult(status="passed", summary="Passed")
         response = client.post(f"/api/generation/runs/{run_id}/resume")
+        if response.status_code == 202:
+            wait_for_run(client, response.json()["id"])
         assert response.status_code == 202
         result = client.get(f"/api/generation/runs/{run_id}").json()
         assert result["status"] == "complete"

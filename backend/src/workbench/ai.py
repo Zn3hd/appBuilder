@@ -7,6 +7,7 @@ from urllib.request import Request, urlopen
 from pydantic import ValidationError
 
 from workbench.schemas import AIStatusResponse, WorkspacePlanSuggestion
+from workbench.settings import model_timeout
 
 
 SYSTEM_PROMPT = """You are a pragmatic software project planner.
@@ -46,7 +47,11 @@ class OllamaClient:
     ) -> None:
         self.base_url = (base_url or os.environ.get("AI_WORKBENCH_OLLAMA_URL", "http://127.0.0.1:11434")).rstrip("/")
         self.model = model or os.environ.get("AI_WORKBENCH_MODEL", "qwen2.5-coder:3b")
-        self.timeout = timeout if timeout is not None else float(os.environ.get("AI_WORKBENCH_TIMEOUT_SECONDS", "300"))
+        self.timeout = timeout if timeout is not None else model_timeout()
+        if timeout is not None:
+            import math
+            if not math.isfinite(timeout) or timeout <= 0:
+                raise ValueError("Timeout must be a finite positive number.")
 
     def suggest_plan(self, workspace_name: str, description: str, task_count: int = 5) -> WorkspacePlanSuggestion:
         system_prompt = f"{SYSTEM_PROMPT}\nThe required task count is exactly {task_count}."

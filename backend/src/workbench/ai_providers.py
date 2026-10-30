@@ -15,6 +15,7 @@ from pydantic import ValidationError
 
 from workbench.ai import AIResponseError, AIServiceUnavailableError, OllamaClient
 from workbench.schemas import AIStatusResponse, WorkspacePlanSuggestion
+from workbench.settings import model_timeout
 
 
 def _load_local_environment() -> None:
@@ -188,7 +189,7 @@ def provider_status(provider: str, model: str | None = None) -> AIStatusResponse
     if provider == "ollama":
         status = OllamaClient(
             model=selected_model,
-            timeout=float(os.environ.get("AI_WORKBENCH_TIMEOUT_SECONDS", "300")),
+            timeout=model_timeout(),
         ).get_status()
         return AIStatusResponse(
             available=status.available and status.model_available,
@@ -296,12 +297,19 @@ class LangChainAIClient:
         response = None
         for attempt in range(MAX_RATE_LIMIT_ATTEMPTS):
             try:
+                # The OpenRouter SDK otherwise enables its own long retry loop,
+                # even when ChatOpenRouter.max_retries is zero.
+                options = {"retries": None} if self.provider == "openrouter" else {}
                 response = self.chat_model.invoke([
                     ("system", system_prompt),
                     ("human", user_prompt),
-                ])
+                ], **options)
                 break
             except Exception as error:
+                if isinstance(error, TimeoutError) or any("timeout" in cls.__name__.lower() for cls in type(error).__mro__):
+                    raise AIServiceUnavailableError(
+                        f"The {PROVIDERS[self.provider]['label']} request timed out. Try again or switch provider."
+                    ) from None
                 if _is_rate_limit(error):
                     if attempt + 1 < MAX_RATE_LIMIT_ATTEMPTS:
                         time.sleep(RATE_LIMIT_BASE_DELAY_SECONDS * (2 ** attempt))
@@ -342,6 +350,7 @@ def create_provider_client(provider: str, model: str | None = None) -> LangChain
     if config is None:
         raise ValueError(f"Unsupported AI provider: {provider}.")
     selected_model = validate_model_name(model or "")
+    timeout = model_timeout()
     status = provider_status(provider, selected_model)
     if not status.available:
         raise AIServiceUnavailableError(status.message)
@@ -353,14 +362,17 @@ def create_provider_client(provider: str, model: str | None = None) -> LangChain
             base_url=os.environ.get("AI_WORKBENCH_OLLAMA_URL", "http://127.0.0.1:11434"),
             temperature=0,
             format="json",
+            client_kwargs={"timeout": timeout},
         )
     elif provider == "gemini":
         chat_model_class = getattr(importlib.import_module("langchain_google_genai"), "ChatGoogleGenerativeAI")
-        chat_model = chat_model_class(model=selected_model, temperature=0)
+        # Google GenAI counts total attempts; zero restores its SDK default.
+        chat_model = chat_model_class(model=selected_model, temperature=0, timeout=timeout, max_retries=1)
     elif provider == "groq":
         chat_model_class = getattr(importlib.import_module("langchain_groq"), "ChatGroq")
-        chat_model = chat_model_class(model=selected_model, temperature=0)
+        chat_model = chat_model_class(model=selected_model, temperature=0, timeout=timeout, max_retries=0)
     else:
         chat_model_class = getattr(importlib.import_module("langchain_openrouter"), "ChatOpenRouter")
-        chat_model = chat_model_class(model=selected_model, temperature=0)
+        # The OpenRouter integration uses milliseconds; other adapters use seconds.
+        chat_model = chat_model_class(model=selected_model, temperature=0, timeout=max(1, int(timeout * 1000)), max_retries=0)
     return LangChainAIClient(provider, selected_model, chat_model)

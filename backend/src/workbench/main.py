@@ -4,9 +4,11 @@ import logging
 from pathlib import Path
 from logging.handlers import RotatingFileHandler
 from time import perf_counter
-import threading
+from functools import partial
 
-from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, Query, Response, UploadFile, status
+import anyio
+
+from fastapi import FastAPI, File, Form, HTTPException, Query, Response, UploadFile, status
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -34,6 +36,8 @@ from workbench.generation import (
     GenerationService,
 )
 from workbench.jobs import DataDirectoryLock, JobQueue
+from workbench.request_security import LocalRequestSecurity
+from workbench.extract_document import extract_requirement
 from workbench.schemas import (
     AIStatusResponse,
     HealthResponse,
@@ -75,6 +79,7 @@ def create_app(
     )
     job_queue = JobQueue(generation_service)
     directory_lock = DataDirectoryLock(generation_service.root)
+    upload_limiter = anyio.CapacityLimiter(2)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
@@ -94,15 +99,14 @@ def create_app(
             if recovered_runs:
                 app_logger.info("Recovered interrupted generation runs=%s", recovered_runs)
             job_queue.start()
-            startup_worker = threading.Thread(target=job_queue.run_pending, daemon=True,
-                                              name="workbench-recovered-jobs")
-            startup_worker.start()
             yield
         finally:
             try:
                 job_queue.stop()
                 pending = job_queue.recover()
                 generation_service.recover_interrupted_runs(skip_run_ids=pending)
+                # Retain data-directory ownership until in-flight workers finish.
+                await anyio.to_thread.run_sync(job_queue.join)
                 app_logger.info("Application stopped.")
             finally:
                 if log_handler is not None:
@@ -122,6 +126,7 @@ def create_app(
     app.state.ai_client = plan_suggestion_generator
     app.state.generation_service = generation_service
     app.state.job_queue = job_queue
+    app.add_middleware(LocalRequestSecurity)
 
     @app.middleware("http")
     async def log_requests(request, call_next):
@@ -179,7 +184,6 @@ def create_app(
 
     @app.post("/api/generation/runs", status_code=status.HTTP_202_ACCEPTED, tags=["generation"])
     async def create_generation_run(
-        background_tasks: BackgroundTasks,
         requirements: list[UploadFile] = File(...),
         source_zip: UploadFile | None = File(default=None),
         deployment_target: str = Form(default="Local standalone application"),
@@ -222,7 +226,9 @@ def create_app(
             if not isinstance(settings.get("fallback_to_ollama", False), bool):
                 raise HTTPException(status_code=422, detail=f"Choose a valid fallback setting for {role}.")
             try:
-                status_info = provider_status(provider, settings["model"])
+                status_info = await anyio.to_thread.run_sync(
+                    provider_status, provider, settings["model"], limiter=upload_limiter,
+                )
             except ValueError as error:
                 raise HTTPException(status_code=422, detail=f"{role}: {error}") from error
             if (
@@ -260,17 +266,16 @@ def create_app(
             if len(source_content) > 25 * 1024 * 1024:
                 raise HTTPException(status_code=413, detail="The optional source ZIP must be 25 MB or smaller.")
         try:
-            run_id = generation_service.create_run(
-                requirement_files,
-                source_content,
-                deployment_target,
-                role_settings=selected_roles,
+            run_id = await anyio.to_thread.run_sync(
+                partial(generation_service.create_run, requirement_files, source_content,
+                        deployment_target, role_settings=selected_roles, requirement_decoder=extract_requirement),
+                limiter=upload_limiter,
             )
         except GenerationError as error:
             raise HTTPException(status_code=422, detail=str(error)) from error
-        job_queue.enqueue(run_id, "analyze")
-        background_tasks.add_task(job_queue.run_pending)
-        return generation_service.get_run(run_id)
+        await anyio.to_thread.run_sync(job_queue.enqueue, run_id, "analyze", limiter=upload_limiter)
+        job_queue.notify()
+        return await anyio.to_thread.run_sync(generation_service.get_run, run_id, limiter=upload_limiter)
 
     @app.get("/api/generation/runs/{run_id}", tags=["generation"])
     def get_generation_run(run_id: str) -> dict[str, object]:
@@ -282,7 +287,6 @@ def create_app(
     @app.post("/api/generation/runs/{run_id}/approve", status_code=status.HTTP_202_ACCEPTED, tags=["generation"])
     def approve_generation_run(
         run_id: str,
-        background_tasks: BackgroundTasks,
         request: ApproveGenerationRequest | None = None,
     ) -> dict[str, object]:
         try:
@@ -298,7 +302,7 @@ def create_app(
             raise HTTPException(status_code=409, detail=str(error)) from error
         except GenerationError as error:
             raise HTTPException(status_code=422, detail=str(error)) from error
-        background_tasks.add_task(job_queue.run_pending)
+        job_queue.notify()
         return generation_service.get_run(run_id)
 
     @app.post("/api/generation/runs/{run_id}/cancel", tags=["generation"])
@@ -312,18 +316,18 @@ def create_app(
             raise HTTPException(status_code=409, detail=str(error)) from error
 
     @app.post("/api/generation/runs/{run_id}/retry", status_code=status.HTTP_202_ACCEPTED, tags=["generation"])
-    def retry_generation_run(run_id: str, background_tasks: BackgroundTasks) -> dict[str, object]:
-        return restart_generation_run(run_id, background_tasks, resume=False)
+    def retry_generation_run(run_id: str) -> dict[str, object]:
+        return restart_generation_run(run_id, resume=False)
 
     @app.post("/api/generation/runs/{run_id}/resume", status_code=status.HTTP_202_ACCEPTED, tags=["generation"])
-    def resume_generation_run(run_id: str, background_tasks: BackgroundTasks) -> dict[str, object]:
-        return restart_generation_run(run_id, background_tasks, resume=True)
+    def resume_generation_run(run_id: str) -> dict[str, object]:
+        return restart_generation_run(run_id, resume=True)
 
-    def restart_generation_run(run_id: str, background_tasks: BackgroundTasks, resume: bool) -> dict[str, object]:
+    def restart_generation_run(run_id: str, resume: bool) -> dict[str, object]:
         try:
             run = generation_service.retry(run_id, resume=resume)
             job_queue.enqueue(run_id, "generate" if run["status"] == "generating" else "analyze")
-            background_tasks.add_task(job_queue.run_pending)
+            job_queue.notify()
             return generation_service.get_run(run_id)
         except GenerationNotFoundError as error:
             raise HTTPException(status_code=404, detail=str(error)) from error

@@ -202,6 +202,7 @@ def test_provider_factory_uses_selected_langchain_integration(
     credential_env,
 ):
     captured = {}
+    monkeypatch.setenv("AI_WORKBENCH_TIMEOUT_SECONDS", "7.5")
     module = ModuleType(module_name)
 
     def make_chat_model(**kwargs):
@@ -224,6 +225,11 @@ def test_provider_factory_uses_selected_langchain_integration(
     assert client.model_name == "selected-model"
     assert captured["model"] == "selected-model"
     assert captured["temperature"] == 0
+    if provider == "ollama":
+        assert captured["client_kwargs"]["timeout"] == 7.5
+    else:
+        assert captured["timeout"] == (7500 if provider == "openrouter" else 7.5)
+        assert captured["max_retries"] == (1 if provider == "gemini" else 0)
     if credential_env:
         assert "api_key" not in captured
         assert "google_api_key" not in captured

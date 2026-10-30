@@ -4,6 +4,13 @@ This file is the compact continuity record for ongoing development. Add an entry
 
 When resuming work, read this file and `TODO.md` first, then inspect only the relevant code and Git diff. Do not use this log as a substitute for source code or test results.
 
+### 2026-10-30 — Fix audited availability, request-origin and extraction issues
+
+- Changed: replaced per-request queue dispatch with one signalled worker; moved readiness and upload work into two bounded upload workers; extract documents once and run PDF/DOCX parsers in disposable processes with deadlines. Mixed PDFs OCR missing-text pages in order, with page, pixel and OCR-time limits and explicit failure reporting.
+- Changed: added explicit allowed hosts and same-origin write checks while retaining originless CLI support; propagated validated provider transport timeouts and disabled nested SDK retries, including Google attempt counting and OpenRouter millisecond conversion. Serialized state reads with writes to avoid Windows file-sharing races. Shutdown retains the directory lock until active work returns.
+- Validation: 177 tests passed and four opt-in Docker tests skipped against the declared dependency versions, including installed-provider configuration and native Windows startup, cancellation, shutdown and resume tests. Dependency consistency, Python compilation and Git whitespace checks passed. No live cloud inference was performed. Docker integration remains pending because the local Docker engine is unavailable.
+- Scope: existing frontend edits were left untouched. Transport timeouts follow SDK connection/read semantics; they are not an absolute wall-clock deadline on streaming generation. Host/origin checks do not add user authentication.
+
 ### 2026-10-30 — Add budget admission, durable jobs and checkpoint resume
 
 - Status: implemented; 147 regression tests pass, with four opt-in Docker tests skipped locally. JavaScript syntax and Git whitespace checks pass.

@@ -92,5 +92,6 @@ It needs no cloud-provider credentials and runs no generated application on the 
 - Generation still supports Python runtime tests and Python/JSON static checks;
   other target runtimes remain unverified. Sandbox `not_run` remains explicitly unverified.
 - Repair candidates are full project responses, not incremental patch transactions.
-- API authentication/origin protection and multi-user/network hosting remain separate
-  development work. Keep this local-first service bound to loopback.
+- Host and same-origin write checks are implemented; originless CLI clients are
+  supported. Authentication and multi-user/network hosting remain separate work.
+  Keep this local-first service bound to loopback.
