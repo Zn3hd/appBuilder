@@ -27,7 +27,7 @@ providers = [
 ]
 dev = [
   "httpx>=0.28.1,<1.0",
-  "pytest>=8.0,<9.0",
+  "pytest>=9.2.0,<10.0",
 ]
 
 [tool.setuptools.packages.find]
