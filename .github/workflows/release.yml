@@ -1,0 +1,57 @@
+name: Stage release
+
+on:
+  push:
+    branches: [sandbox, staging, main]
+
+permissions:
+  contents: read
+
+# A newer version replaces one that is still waiting for approval.
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    uses: ./.github/workflows/tests.yml
+    with:
+      stage: ${{ github.ref_name == 'main' && 'prod' || github.ref_name }}
+
+  test-build:
+    if: github.ref_name != 'main'
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: ${{ github.ref_name }}
+    steps:
+      - env:
+          STAGE: ${{ github.ref_name }}
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          {
+            echo "## $STAGE build $VERSION"
+            echo "Download **ai-workbench-$STAGE-$VERSION** under Artifacts on this page, extract it and run start.cmd."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  release:
+    if: github.ref_name == 'main'
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: production # waits for the owner's approval
+    permissions:
+      contents: write
+    env:
+      NAME: ai-workbench-${{ needs.verify.outputs.version }}
+      VERSION: ${{ needs.verify.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: ai-workbench-prod-${{ needs.verify.outputs.version }}
+          path: ${{ env.NAME }}
+      - run: zip -r "$NAME.zip" "$NAME"
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release create "v$VERSION" "$NAME.zip" --target "$GITHUB_SHA" --title "AI Workbench $VERSION" --generate-notes
