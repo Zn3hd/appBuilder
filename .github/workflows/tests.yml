@@ -33,7 +33,9 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: '${{ matrix.python }}'
-      - run: python -m pip install -e '.[dev]'
+      # The provider libraries are included so their real adapters are tested.
+      - run: python -m pip install -e '.[dev,providers,agent]'
+      - run: python -m pip install --no-deps -r release/repair-agent.txt
       - run: python -m pytest -q
       - run: node --check backend/src/workbench/static/app.js
 
@@ -50,6 +52,22 @@ jobs:
       - run: python -m pytest -q tests/test_live_sandbox.py
         env:
           WORKBENCH_LIVE_SANDBOX: '1'
+
+  browser-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -e '.[dev,agent]'
+      - run: python -m pip install --no-deps -r release/repair-agent.txt
+      - run: docker build -t ai-workbench-python-sandbox:1 sandbox
+      - run: docker build -t ai-workbench-web-sandbox:1 sandbox/web
+      - run: python -m pytest -q tests/test_live_web_sandbox.py tests/test_live_repair_agent.py
+        env:
+          WORKBENCH_LIVE_WEB_SANDBOX: '1'
 
   package:
     runs-on: windows-latest
@@ -93,7 +111,7 @@ jobs:
   tests:
     name: ${{ github.event_name == 'pull_request' && 'tests' || 'tests (branch)' }}
     if: always()
-    needs: [regression, docker-integration, package]
+    needs: [regression, docker-integration, browser-tests, package]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

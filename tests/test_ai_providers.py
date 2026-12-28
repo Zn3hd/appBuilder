@@ -1,5 +1,7 @@
 import json
 import sys
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from types import ModuleType
 
 import pytest
@@ -106,13 +108,13 @@ def test_role_defaults_are_configured_and_can_be_overridden_by_environment(monke
     monkeypatch.delenv("WORKBENCH_SUPERVISOR_MODEL", raising=False)
     defaults = role_defaults()
 
-    assert defaults["supervisor"]["provider"] == "gemini"
-    assert defaults["context"]["provider"] == "gemini"
-    assert defaults["code_generator"]["provider"] == "groq"
-    assert defaults["code_generator"]["model"] == "Qwen3.8-27B"
-    assert defaults["reviewer"]["model"] == "gpt-oss-120b"
-    assert defaults["tester"]["provider"] == "ollama"
-    assert defaults["tester"]["model"] == "qwen2.5-coder:3b"
+    assert {role: (item["provider"], item["model"]) for role, item in defaults.items()} == {
+        "supervisor": ("cloudflare", "@cf/openai/gpt-oss-120b"),
+        "context": ("cloudflare", "@cf/openai/gpt-oss-120b"),
+        "code_generator": ("cloudflare", "@cf/qwen/qwen3.8-27b"),
+        "reviewer": ("openrouter", "z-ai/glm-5.3:free"),
+        "tester": ("openrouter", "z-ai/glm-5.3:free"),
+    }
 
     monkeypatch.setenv("WORKBENCH_SUPERVISOR_PROVIDER", "ollama")
     monkeypatch.setenv("WORKBENCH_SUPERVISOR_MODEL", "editable-local-model")
@@ -233,3 +235,219 @@ def test_provider_factory_uses_selected_langchain_integration(
     if credential_env:
         assert "api_key" not in captured
         assert "google_api_key" not in captured
+
+
+ACCOUNT_ID = "0123456789abcdef0123456789abcdef"
+
+
+@pytest.fixture
+def cloudflare(monkeypatch):
+    monkeypatch.setenv("CLOUDFLARE_ACCOUNT_ID", ACCOUNT_ID)
+    monkeypatch.setenv("CLOUDFLARE_API_TOKEN", "cloudflare-test-token")
+    monkeypatch.setattr("workbench.ai_providers.importlib.util.find_spec", lambda _: object())
+
+
+@pytest.mark.parametrize("missing", ["CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_API_TOKEN"])
+def test_cloudflare_needs_both_the_account_id_and_the_token(cloudflare, monkeypatch, missing):
+    assert provider_status("cloudflare", "@cf/qwen/qwen3.8-27b").available is True
+    monkeypatch.delenv(missing)
+
+    status = provider_status("cloudflare", "@cf/qwen/qwen3.8-27b")
+    option = next(item for item in provider_options() if item["id"] == "cloudflare")
+
+    assert status.available is False
+    assert missing in status.message
+    assert option["status"] == "key missing"
+
+
+@pytest.mark.parametrize("account", ["short", "../accounts/other", ACCOUNT_ID + "/x"])
+def test_cloudflare_rejects_an_account_id_that_is_not_one(cloudflare, monkeypatch, account):
+    monkeypatch.setenv("CLOUDFLARE_ACCOUNT_ID", account)
+
+    status = provider_status("cloudflare", "@cf/qwen/qwen3.8-27b")
+
+    assert status.available is False
+    assert "32" in status.message
+
+
+@pytest.mark.parametrize(("model", "temperature", "effort"), [
+    ("@cf/qwen/qwen3.8-27b", 1, "low"),
+    ("@cf/openai/gpt-oss-120b", 0, "low"),
+    ("@cf/meta/llama-3.3-70b-instruct-fp8-fast", 0, None),
+])
+def test_cloudflare_client_settings(cloudflare, monkeypatch, model, temperature, effort):
+    captured = {}
+    sent = {}
+
+    class RecordingModel(StubChatModel):
+        def invoke(self, messages, **options):
+            sent.update(options)
+            return super().invoke(messages)
+
+    module = ModuleType("langchain_openai")
+    module.ChatOpenAI = lambda **kwargs: captured.update(kwargs) or RecordingModel("{}")
+    monkeypatch.setitem(sys.modules, "langchain_openai", module)
+    monkeypatch.setenv("AI_WORKBENCH_TIMEOUT_SECONDS", "7.5")
+
+    create_provider_client("cloudflare", model).generate_json("system", "user")
+
+    assert captured["model"] == model
+    assert captured["base_url"] == f"https://api.cloudflare.com/client/v4/accounts/{ACCOUNT_ID}/ai/v1"
+    assert captured["api_key"] == "cloudflare-test-token"
+    assert captured["temperature"] == temperature
+    assert captured["max_tokens"] == 16_000
+    assert captured["max_retries"] == 0
+    assert captured["timeout"] == 7.5
+    assert captured["extra_body"] == {"response_format": {"type": "json_object"}}
+    assert sent == ({"reasoning_effort": effort} if effort else {})
+
+
+def test_tokens_are_redacted_like_keys(monkeypatch):
+    monkeypatch.setenv("CLOUDFLARE_API_TOKEN", "secret-token-value")
+    assert providers_module.redact_api_keys("use secret-token-value here") == "use [REDACTED] here"
+
+
+@pytest.mark.parametrize("content", [
+    '```json\n{"ok": true}\n```',
+    '<think>Maybe {"ok": false}?</think>\n{"ok": true}',
+    'Here is the result:\n{"ok": true}\nDone.',
+])
+def test_json_is_found_when_a_model_adds_text_around_it(content):
+    client = LangChainAIClient("cloudflare", "test-model", StubChatModel(content))
+    assert client.generate_json("system", "user") == {"ok": True}
+
+
+def test_a_reply_cut_off_at_the_length_limit_says_so():
+    class CutOff:
+        def invoke(self, _messages):
+            return type("Message", (), {
+                "content": '{"files": [{"path": "main.py", "content": "import',
+                "response_metadata": {"finish_reason": "length"},
+            })()
+
+    with pytest.raises(AIResponseError, match="length limit"):
+        LangChainAIClient("cloudflare", "test-model", CutOff()).generate_json("system", "user")
+
+
+@pytest.mark.parametrize(("provider", "status_code", "upstream", "expected"), [
+    ("cloudflare", 429, "you have used up your daily free allocation of 10,000 neurons", "00:00 UTC"),
+    ("openrouter", 429, "Rate limit exceeded: free-models-per-day. Add 10 credits", "free allowance"),
+    ("openrouter", 404, "No endpoints found matching your data policy (Free model training)", "privacy settings"),
+    ("cloudflare", 401, "Authentication error", "CLOUDFLARE_API_TOKEN"),
+])
+def test_known_provider_refusals_are_explained_without_retrying(
+    monkeypatch, provider, status_code, upstream, expected,
+):
+    class Refused(Exception):
+        pass
+
+    class RefusingModel:
+        calls = 0
+
+        def invoke(self, _messages, **_options):
+            self.calls += 1
+            error = Refused(f"{upstream} private-detail")
+            error.status_code = status_code
+            raise error
+
+    monkeypatch.setattr(providers_module.time, "sleep", lambda _: pytest.fail("must not retry"))
+    model = RefusingModel()
+
+    with pytest.raises(AIServiceUnavailableError) as error:
+        LangChainAIClient(provider, "test-model", model).generate_json("system", "user")
+
+    assert expected in str(error.value)
+    assert "private-detail" not in str(error.value)
+    assert model.calls == 1
+
+
+@pytest.fixture
+def provider_server():
+    """A local stand-in for a provider, so the installed SDKs can be tested for real."""
+    class Handler(BaseHTTPRequestHandler):
+        requests, reply = [], (200, {})
+
+        def do_POST(self):
+            body = self.rfile.read(int(self.headers["Content-Length"]))
+            self.requests.append((self.path, json.loads(body)))
+            status, reply = Handler.reply
+            data = json.dumps(reply).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, *_args):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    Handler.url = f"http://127.0.0.1:{server.server_port}"
+    yield Handler
+    server.shutdown()
+    server.server_close()
+
+
+def connect_to(server, monkeypatch, provider, module_name, class_name, url_option):
+    module = pytest.importorskip(module_name)
+    real_class = getattr(module, class_name)
+    monkeypatch.setattr(
+        module, class_name, lambda **options: real_class(**{**options, url_option: server.url}),
+    )
+    return create_provider_client(provider, "@cf/qwen/qwen3.8-27b" if provider == "cloudflare" else "z-ai/glm-5.3:free")
+
+
+def completion(content, finish_reason="stop"):
+    return 200, {
+        "id": "1", "object": "chat.completion", "created": 1, "model": "test-model",
+        "choices": [{"index": 0, "finish_reason": finish_reason,
+                     "message": {"role": "assistant", "content": content}}],
+        "usage": {"prompt_tokens": 11, "completion_tokens": 22, "total_tokens": 33},
+    }
+
+
+def test_installed_cloudflare_adapter_sends_the_documented_request(cloudflare, monkeypatch, provider_server):
+    client = connect_to(provider_server, monkeypatch, "cloudflare", "langchain_openai", "ChatOpenAI", "base_url")
+    provider_server.reply = completion('{"ok": true}')
+
+    assert client.generate_json("system", "user") == {"ok": True}
+    assert client.last_usage == {"input_tokens": 11, "output_tokens": 22}
+    path, sent = provider_server.requests[0]
+    assert path == "/chat/completions"
+    assert sent == {
+        "model": "@cf/qwen/qwen3.8-27b", "stream": False,
+        "messages": [{"role": "system", "content": "system"}, {"role": "user", "content": "user"}],
+        "max_completion_tokens": 16_000, "reasoning_effort": "low",
+        "temperature": 1, "top_p": 0.95, "response_format": {"type": "json_object"},
+    }
+
+    # A cut-off reply still counts against the budget.
+    provider_server.reply = completion('{"files": [', "length")
+    with pytest.raises(AIResponseError, match="length limit"):
+        client.generate_json("system", "user")
+    assert client.last_usage == {"input_tokens": 11, "output_tokens": 22}
+
+
+@pytest.mark.parametrize(("provider", "status_code", "body", "expected"), [
+    ("cloudflare", 429, {"errors": [{"message": "AiError: you have used up your daily free allocation of 10,000 neurons", "code": 3036}]}, "free allowance"),
+    ("cloudflare", 401, {"errors": [{"message": "Authentication error", "code": 10000}]}, "CLOUDFLARE_API_TOKEN"),
+    ("cloudflare", 404, {"errors": [{"message": "Could not route to /accounts/x/ai/v1", "code": 7003}]}, "CLOUDFLARE_ACCOUNT_ID"),
+    ("openrouter", 429, {"error": {"code": 429, "message": "Rate limit exceeded: free-models-per-day. Add 10 credits"}}, "free allowance"),
+    ("openrouter", 404, {"error": {"code": 404, "message": "No endpoints found matching your data policy (Free model training)"}}, "privacy settings"),
+    ("openrouter", 401, {"error": {"code": 401, "message": "User not found."}}, "OPENROUTER_API_KEY"),
+])
+def test_installed_adapters_refusals_are_explained(
+    cloudflare, monkeypatch, provider_server, provider, status_code, body, expected,
+):
+    monkeypatch.setenv("OPENROUTER_API_KEY", "openrouter-test-key")
+    client = connect_to(provider_server, monkeypatch, provider, *{
+        "cloudflare": ("langchain_openai", "ChatOpenAI", "base_url"),
+        "openrouter": ("langchain_openrouter", "ChatOpenRouter", "base_url"),
+    }[provider])
+    provider_server.reply = (status_code, body)
+
+    with pytest.raises(AIServiceUnavailableError, match=expected):
+        client.generate_json("system", "user")
+
+    assert len(provider_server.requests) == 1

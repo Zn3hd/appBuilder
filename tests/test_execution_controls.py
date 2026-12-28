@@ -202,7 +202,7 @@ def test_resume_reuses_models_but_reexecutes_verification(tmp_path):
     service.generate(run_id)
     result = service.get_run(run_id)
     assert result["status"] == "complete", result.get("error")
-    assert result["checkpoint_hits"] == 4
+    assert result["checkpoint_hits"] == 3
     assert agent.generations == calls
     assert result["token_usage"]["total_tokens"] == usage
     assert verified == [True]
@@ -351,7 +351,7 @@ def test_api_resume_dispatches_saved_work(tmp_path):
         assert response.status_code == 202
         result = client.get(f"/api/generation/runs/{run_id}").json()
         assert result["status"] == "complete"
-        assert result["checkpoint_hits"] == 4
+        assert result["checkpoint_hits"] == 3
         assert app.state.job_queue.get(result["job_id"])["status"] == "done"
 
 

@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
+import importlib.resources
 from io import BytesIO
+import json
 import logging
 import os
-from pathlib import PurePosixPath
 import re
 import shutil
 import subprocess
@@ -13,79 +15,50 @@ from typing import Callable, Literal
 from uuid import uuid4
 import zipfile
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
+
+from workbench.project_tests import ProjectKind, is_test_file, project_kind
 
 
 MAX_SANDBOX_OUTPUT_BYTES = 64_000
 MAX_SANDBOX_INPUT_BYTES = 11_000_000
 SANDBOX_TIMEOUT_SECONDS = 90
 SANDBOX_TEST_TIMEOUT_SECONDS = 60
+SANDBOX_WEB_TIMEOUT_SECONDS = 210
+SANDBOX_WEB_TEST_TIMEOUT_SECONDS = 150
 SANDBOX_MEMORY = "512m"
 SANDBOX_PIDS_LIMIT = "128"
 SANDBOX_CPUS = "1"
 
-_PYTEST_BOOTSTRAP = r"""
-import io
-import importlib.util
-import os
-from pathlib import Path, PurePosixPath
-import subprocess
-import sys
-import zipfile
+# What the web container offers generated apps. Keep it in step with sandbox/web/requirements.txt.
+WEB_LIBRARIES = (
+    "Flask, Flask-SQLAlchemy, Flask-Login, Flask-WTF, FastAPI, Uvicorn, Django, SQLAlchemy, Jinja2, "
+    "python-multipart, httpx, requests, python-dotenv, pydantic-settings, Waitress and Gunicorn"
+)
 
-workspace = Path("/work/project")
-workspace.mkdir(parents=True, exist_ok=True)
-payload = sys.stdin.buffer.read(11_000_001)
-if len(payload) > 11_000_000:
-    print("Sandbox input exceeded the project size limit.")
-    raise SystemExit(125)
 
-with zipfile.ZipFile(io.BytesIO(payload)) as archive:
-    entries = archive.infolist()
-    if len(entries) > 100:
-        print("Sandbox input exceeded the file count limit.")
-        raise SystemExit(125)
-    for entry in entries:
-        path = PurePosixPath(entry.filename)
-        mode = entry.external_attr >> 16
-        if (path.is_absolute() or any(part in {"", ".", ".."} for part in path.parts)
-                or (mode & 0o170000) == 0o120000):
-            print("Sandbox input contained an unsafe path.")
-            raise SystemExit(125)
-        destination = workspace.joinpath(*path.parts)
-        if entry.is_dir():
-            destination.mkdir(parents=True, exist_ok=True)
-        else:
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            destination.write_bytes(archive.read(entry))
+@dataclass(frozen=True)
+class _Limits:
+    memory: str
+    pids: str
+    tmp: str
+    test_seconds: int
+    total_seconds: int
+    extra: tuple[str, ...] = ()
 
-if importlib.util.find_spec("pytest") is None:
-    print("Pytest is not installed in the configured sandbox image.")
-    print("AI_WORKBENCH_TEST_RESULT=not_run")
-    raise SystemExit(125)
 
-print("AI_WORKBENCH_TEST_STARTED", flush=True)
-try:
-    result = subprocess.run(
-        [sys.executable, "-m", "pytest", "-q", "-c", "/dev/null"],
-        cwd=workspace,
-        env={"PATH": os.environ.get("PATH", ""), "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"},
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        timeout=60,
-        check=False,
-    )
-except subprocess.TimeoutExpired as error:
-    output = error.stdout or b""
-    if isinstance(output, bytes):
-        output = output.decode("utf-8", errors="replace")
-    print(output[-64000:])
-    print("AI_WORKBENCH_TEST_RESULT=timed_out")
-else:
-    print(result.stdout[-64000:])
-    print(f"AI_WORKBENCH_TEST_RESULT={'passed' if result.returncode == 0 else 'failed'}")
-"""
+def _limits(kind: ProjectKind) -> _Limits:
+    if kind == "web":
+        # Chromium needs shared memory; this is the container's own, not the host's.
+        return _Limits("1536m", "256", "256m", SANDBOX_WEB_TEST_TIMEOUT_SECONDS,
+                       SANDBOX_WEB_TIMEOUT_SECONDS, ("--shm-size=256m",))
+    return _Limits(SANDBOX_MEMORY, SANDBOX_PIDS_LIMIT, "64m",
+                   SANDBOX_TEST_TIMEOUT_SECONDS, SANDBOX_TIMEOUT_SECONDS)
+
+
+def container_source(name: str) -> str:
+    """The text of a file that runs inside the container, not here."""
+    return importlib.resources.files("workbench").joinpath(name).read_text(encoding="utf-8")
 
 
 class SandboxTestResult(BaseModel):
@@ -94,6 +67,8 @@ class SandboxTestResult(BaseModel):
     output: str = ""
     duration_seconds: float = 0
     return_code: int | None = None
+    # Test files that failed because of their own mistakes, not because of the app.
+    broken_tests: list[str] = Field(default_factory=list)
 
 
 class DockerTestSandbox:
@@ -102,12 +77,41 @@ class DockerTestSandbox:
         logger: logging.Logger,
         runtime: str | None = None,
         image: str | None = None,
+        web_image: str | None = None,
     ) -> None:
         self.logger = logger
         self.runtime = runtime or os.environ.get("AI_WORKBENCH_CONTAINER_RUNTIME", "docker")
         self.image = image or os.environ.get("AI_WORKBENCH_SANDBOX_IMAGE", "ai-workbench-python-sandbox:1")
-        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/:@-]*", self.image):
-            raise ValueError("The sandbox image must be a local image name, not a command or argument list.")
+        self.web_image = web_image or os.environ.get("AI_WORKBENCH_WEB_SANDBOX_IMAGE", "ai-workbench-web-sandbox:1")
+        for name in (self.image, self.web_image):
+            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/:@-]*", name):
+                raise ValueError("The sandbox image must be a local image name, not a command or argument list.")
+
+    def executable(self) -> str | None:
+        return shutil.which(self.runtime)
+
+    def container_options(self, kind: ProjectKind) -> tuple[list[str], str]:
+        """The restrictions that every container for generated code gets, and its image."""
+        limits = _limits(kind)
+        return [
+            "--pull=never",
+            "--network=none",
+            "--read-only",
+            "--cap-drop=ALL",
+            "--security-opt=no-new-privileges",
+            f"--pids-limit={limits.pids}",
+            f"--memory={limits.memory}",
+            f"--memory-swap={limits.memory}",
+            f"--cpus={SANDBOX_CPUS}",
+            *limits.extra,
+            "--user=65534:65534",
+            "--tmpfs",
+            f"/tmp:rw,noexec,nosuid,nodev,size={limits.tmp},mode=1777",
+            "--tmpfs",
+            "/work:rw,noexec,nosuid,nodev,size=128m,mode=1777",
+            "--workdir",
+            "/work",
+        ], self.web_image if kind == "web" else self.image
 
     def run_python_tests(
         self,
@@ -117,12 +121,7 @@ class DockerTestSandbox:
         test_files = [
             path
             for path in files
-            if path.casefold().endswith(".py")
-            and (
-                PurePosixPath(path).name.casefold().startswith("test_")
-                or PurePosixPath(path).name.casefold().endswith("_test.py")
-                or "tests" in {part.casefold() for part in PurePosixPath(path).parts[:-1]}
-            )
+            if path.casefold().endswith(".py") and is_test_file(path)
         ]
         if not test_files:
             return SandboxTestResult(
@@ -130,13 +129,16 @@ class DockerTestSandbox:
                 summary="No Python test files were generated; sandbox tests were not run.",
             )
 
-        executable = shutil.which(self.runtime)
+        executable = self.executable()
         if executable is None:
             return SandboxTestResult(
                 status="not_run",
                 summary=f"Python tests were not run: container runtime '{self.runtime}' is not installed.",
             )
 
+        kind = project_kind(files)
+        limits = _limits(kind)
+        options, image = self.container_options(kind)
         archive_buffer = BytesIO()
         with zipfile.ZipFile(archive_buffer, "w", compression=zipfile.ZIP_DEFLATED) as archive:
             for path, content in files.items():
@@ -149,30 +151,16 @@ class DockerTestSandbox:
             "run",
             "--rm",
             "--interactive",
-            "--pull=never",
             "--name",
             container_name,
-            "--network=none",
-            "--read-only",
-            "--cap-drop=ALL",
-            "--security-opt=no-new-privileges",
-            f"--pids-limit={SANDBOX_PIDS_LIMIT}",
-            f"--memory={SANDBOX_MEMORY}",
-            f"--memory-swap={SANDBOX_MEMORY}",
-            f"--cpus={SANDBOX_CPUS}",
-            "--user=65534:65534",
-            "--tmpfs",
-            "/tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777",
-            "--tmpfs",
-            "/work:rw,noexec,nosuid,nodev,size=128m,mode=1777",
-            "--workdir",
-            "/work",
-            "--env",
-            "PYTEST_DISABLE_PLUGIN_AUTOLOAD=1",
-            self.image,
+            *options,
+            image,
             "python",
             "-c",
-            _PYTEST_BOOTSTRAP,
+            container_source("sandbox_runner.py"),
+            kind,
+            str(limits.test_seconds),
+            container_source("sandbox_checks.py"),
         ]
         started = monotonic()
         output = bytearray()
@@ -206,7 +194,7 @@ class DockerTestSandbox:
             except BrokenPipeError:
                 process.stdin.close()
 
-            deadline = started + SANDBOX_TIMEOUT_SECONDS
+            deadline = started + limits.total_seconds
             while process.poll() is None:
                 if cancelled is not None and cancelled():
                     cancelled_run = True
@@ -217,14 +205,14 @@ class DockerTestSandbox:
                 sleep(0.2)
 
             if timed_out or cancelled_run:
-                self._stop_container(executable, container_name)
+                self.remove_container(executable, container_name)
                 process.kill()
                 process.wait()
             reader.join(timeout=2)
         except (OSError, subprocess.SubprocessError) as error:
             self.logger.warning("Sandbox test runner unavailable: %s", error)
             if process is not None and process.poll() is None:
-                self._stop_container(executable, container_name)
+                self.remove_container(executable, container_name)
                 process.kill()
                 process.wait()
             return SandboxTestResult(
@@ -247,7 +235,7 @@ class DockerTestSandbox:
         if timed_out:
             return SandboxTestResult(
                 status="timed_out",
-                summary=f"Python tests exceeded the {SANDBOX_TIMEOUT_SECONDS}-second sandbox limit.",
+                summary=f"Python tests exceeded the {limits.total_seconds}-second sandbox limit.",
                 output=captured,
                 duration_seconds=round(monotonic() - started, 2),
             )
@@ -266,18 +254,28 @@ class DockerTestSandbox:
                 output=captured,
                 duration_seconds=round(monotonic() - started, 2),
                 return_code=process.returncode,
+                broken_tests=self._broken_tests(captured),
+            )
+        if result_marker.startswith("AI_WORKBENCH_TEST_RESULT=missing:"):
+            libraries = ", ".join(result_marker.partition("missing:")[2].split(","))
+            return SandboxTestResult(
+                status="not_run",
+                summary=f"Tests could not run: the test container does not have {libraries}.",
+                output=captured,
+                duration_seconds=round(monotonic() - started, 2),
+                return_code=process.returncode,
             )
         if result_marker == "AI_WORKBENCH_TEST_RESULT=timed_out":
             return SandboxTestResult(
                 status="timed_out",
-                summary=f"Python tests exceeded the {SANDBOX_TEST_TIMEOUT_SECONDS}-second sandbox limit.",
+                summary=f"Python tests exceeded the {limits.test_seconds}-second sandbox limit.",
                 output=captured,
                 duration_seconds=round(monotonic() - started, 2),
             )
         if result_marker == "AI_WORKBENCH_TEST_RESULT=not_run":
             return SandboxTestResult(
                 status="not_run",
-                summary="Python tests were not run because pytest is missing from the configured sandbox image.",
+                summary="Python tests were not run because pytest or Playwright is missing from the configured sandbox image.",
                 output=captured,
                 duration_seconds=round(monotonic() - started, 2),
                 return_code=process.returncode,
@@ -293,13 +291,22 @@ class DockerTestSandbox:
         return SandboxTestResult(
             status="not_run",
             summary=(
-                "Python tests were not run: the configured sandbox image is unavailable or its "
-                "test runner could not start. See the test output and sandbox setup instructions."
+                f"Python tests were not run: the sandbox image {image} is unavailable or its "
+                "test runner could not start. See the test output and the sandbox setup steps in the README."
             ),
             output=captured,
             duration_seconds=round(monotonic() - started, 2),
             return_code=process.returncode,
         )
+
+    @staticmethod
+    def _broken_tests(output: str) -> list[str]:
+        reports = re.findall(r"^AI_WORKBENCH_TEST_BROKEN=(.*)$", output, re.MULTILINE)
+        try:
+            paths = json.loads(reports[-1]) if reports else []
+        except json.JSONDecodeError:
+            return []
+        return [path for path in paths if isinstance(path, str)] if isinstance(paths, list) else []
 
     @staticmethod
     def _decoded_output(output: bytearray) -> str:
@@ -308,7 +315,7 @@ class DockerTestSandbox:
             text = "[Earlier sandbox output truncated.]\n" + text
         return text
 
-    def _stop_container(self, executable: str, container_name: str) -> None:
+    def remove_container(self, executable: str, container_name: str) -> None:
         try:
             subprocess.run(
                 [executable, "rm", "--force", container_name],

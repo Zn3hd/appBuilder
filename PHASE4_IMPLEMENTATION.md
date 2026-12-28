@@ -77,6 +77,9 @@ Opt-in real Docker tests require a trusted local sandbox image:
 ```bash
 docker build -t ai-workbench-python-sandbox:1 sandbox
 WORKBENCH_LIVE_SANDBOX=1 PYTHONPATH=backend/src python -m pytest -q tests/test_live_sandbox.py
+
+docker build -t ai-workbench-web-sandbox:1 sandbox/web
+WORKBENCH_LIVE_WEB_SANDBOX=1 PYTHONPATH=backend/src python -m pytest -q tests/test_live_web_sandbox.py tests/test_live_repair_agent.py
 ```
 
 On PowerShell, set `$env:WORKBENCH_LIVE_SANDBOX = "1"` and run the pytest command.

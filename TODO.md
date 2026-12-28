@@ -27,14 +27,15 @@
 - [x] Build the sandbox image and perform a live Docker integration test.
 - [x] Add OCR and broader document support, plus per-requirement traceability.
 - [x] Decide to add macOS-native application packaging as a supported PyInstaller app-bundle profile, alongside the existing Windows and Docker packaging templates.
-- [x] Add LangChain provider adapters for Ollama/Qwen, Gemini Flash, Groq, and OpenRouter with environment-only cloud credentials.
+- [x] Add LangChain provider adapters for Ollama/Qwen, Gemini Flash, Groq, OpenRouter, and Cloudflare Workers AI with environment-only cloud credentials.
 - [x] Add editable per-role provider/model defaults, context-agent model routing, cloud consent, rate-limit retries, optional local fallback, and run/daily token estimates.
 
 ## Next
 
 - [x] Add bounded independent-review repair and runtime correction loops (Phases 1–2).
 - [x] Correct sandbox cancellation, protect verification files during repairs, and persist terminal correction outcomes (Phase 3).
-- [ ] Verify the correction loop with live local Ollama and Docker, including cancellation and one intentionally failing Python test.
+- [x] Test generated web apps with Playwright, and repair failing tests with mini-SWE-agent inside the test container.
+- [ ] Verify the correction loop, including the repair agent, with live models and Docker, including cancellation and one intentionally failing Python test.
 - [x] Add provider budget preflight before generation-agent calls, with persistent reservations.
 - [x] Add validated model checkpoints, explicit resume and a durable serial job queue.
 - [x] Add Python 3.11/3.12 CI and opt-in real Docker regression coverage.

@@ -1,26 +1,26 @@
 [roles.supervisor]
-provider = "gemini"
-model = "gemini-2.5-flash"
+provider = "cloudflare"
+model = "@cf/openai/gpt-oss-120b"
 fallback_to_ollama = false
 
 [roles.context]
-provider = "gemini"
-model = "gemini-2.5-flash"
+provider = "cloudflare"
+model = "@cf/openai/gpt-oss-120b"
 fallback_to_ollama = false
 
 [roles.code_generator]
-provider = "groq"
-model = "Qwen3.8-27B"
+provider = "cloudflare"
+model = "@cf/qwen/qwen3.8-27b"
 fallback_to_ollama = false
 
 [roles.reviewer]
-provider = "groq"
-model = "gpt-oss-120b"
+provider = "openrouter"
+model = "z-ai/glm-5.3:free"
 fallback_to_ollama = false
 
 [roles.tester]
-provider = "ollama"
-model = "qwen2.5-coder:3b"
+provider = "openrouter"
+model = "z-ai/glm-5.3:free"
 fallback_to_ollama = false
 
 [fallback]

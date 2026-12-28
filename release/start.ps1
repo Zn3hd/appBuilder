@@ -38,7 +38,10 @@ if (-not (Test-Path -LiteralPath $installed)) {
     & $systemPython -m venv .venv
     if ($LASTEXITCODE -ne 0) { Stop-WithMessage 'Could not create the Python environment.' }
     $wheel = (Get-ChildItem -LiteralPath $PSScriptRoot -Filter '*.whl' | Select-Object -First 1).FullName
-    & $python -m pip install --quiet --disable-pip-version-check --constraint constraints.txt "$wheel[providers]"
+    & $python -m pip install --quiet --disable-pip-version-check --constraint constraints.txt "$wheel[providers,agent]"
+    if ($LASTEXITCODE -eq 0) {
+        & $python -m pip install --quiet --disable-pip-version-check --no-deps -r repair-agent.txt
+    }
     if ($LASTEXITCODE -ne 0) { Stop-WithMessage 'Installation failed. Check your internet connection and try again.' }
     Set-Content -LiteralPath $installed -Value $build.version
 }

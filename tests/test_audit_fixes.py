@@ -277,11 +277,12 @@ def test_real_pdf_worker_extracts_readable_pdf():
 @pytest.mark.parametrize('provider,module', [
     ('ollama', 'langchain_ollama'), ('gemini', 'langchain_google_genai'),
     ('groq', 'langchain_groq'), ('openrouter', 'langchain_openrouter'),
+    ('cloudflare', 'langchain_openai'),
 ])
 def test_installed_provider_adapters_accept_timeout_configuration(monkeypatch, provider, module):
     # Optional integration validation without sending any model requests.
     pytest.importorskip(module)
-    for key in ('GOOGLE_API_KEY', 'GROQ_API_KEY', 'OPENROUTER_API_KEY'):
+    for key in ('GOOGLE_API_KEY', 'GROQ_API_KEY', 'OPENROUTER_API_KEY', 'CLOUDFLARE_API_TOKEN', 'CLOUDFLARE_ACCOUNT_ID'):
         monkeypatch.setenv(key, 'test-placeholder-not-a-real-key')
     monkeypatch.setenv('AI_WORKBENCH_TIMEOUT_SECONDS', '7.5')
     monkeypatch.setattr(ai_providers, 'provider_status', lambda *args: SimpleNamespace(available=True))

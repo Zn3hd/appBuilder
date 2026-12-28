@@ -70,3 +70,29 @@ def test_passed_sandbox_is_verified(tmp_path):
     result = run(tmp_path, Agent(), "passed")
     assert result["status"] == "complete"
     assert result["verification_status"] == "verified"
+
+
+def test_repairs_ask_for_more_thinking_than_first_drafts(tmp_path):
+    asked = []
+
+    class Client:
+        def __init__(self, agent):
+            self.agent = agent
+            self.thinking = "low"
+
+        def generate_json(self, system_prompt, user_prompt):
+            if "code generator agent" in system_prompt:
+                asked.append(self.thinking)
+            return self.agent.generate_json(system_prompt, user_prompt)
+
+    agent = Agent(blocked=True)
+    service = GenerationService(
+        tmp_path, agent, logging.getLogger("test-gate"),
+        ai_client_factory=lambda provider, model: Client(agent),
+    )
+    run_id = service.create_run([("requirements.md", b"Build a runnable local Python application for users to check their notes. Include useful errors, basic validation, a README, and automated verification of the expected output.")], None, "Local Python")
+    service.analyze(run_id)
+    service.approve(run_id)
+    service.generate(run_id)
+
+    assert asked == ["low", "medium"]

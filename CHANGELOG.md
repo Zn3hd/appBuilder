@@ -4,6 +4,30 @@ This file is the compact continuity record for ongoing development. Add an entry
 
 When resuming work, read this file and `TODO.md` first, then inspect only the relevant code and Git diff. Do not use this log as a substitute for source code or test results.
 
+### 2026-12-28 — Repair failing tests with mini-SWE-agent
+
+- Changed: when tests fail, mini-SWE-agent now fixes the code step by step inside a test container instead of rewriting the whole project from shortened files. It uses the code generator's model, with limits of 15 steps, 10 minutes and 60 seconds per command. Token budgets, redaction and cancellation apply to every step. Finished repairs are saved, so resuming a run doesn't pay for them again. The repair history shows each step.
+- Safety: the agent's own claim of success is never used. Changed test files are restored, the result goes through the same file checks and review as before, and the tests run again in a fresh container.
+- Fallback: the full rewrite is still used without Docker, without the package, or with `AI_WORKBENCH_REPAIR_AGENT=off`.
+- Packaging: `mini-swe-agent==3.1.0` is installed with `--no-deps` (`release/repair-agent.txt`). The new `agent` extra holds the three small libraries that its agent loop needs. A normal install would add about 50 more packages, including `litellm`, which the workbench doesn't use.
+- Validation: 288 tests passed locally. Five opt-in container tests also passed against real Docker, including a broken web app that was repaired and then verified in the browser. They also check that the repair container has no network, a read-only disk and no privileges, and that none is left behind. A sandbox package was built, installed and started on Windows; `release/smoke.ps1` now also checks that the repair agent is usable in it.
+- Follow-up: the repairs in these tests use scripted replies. No live model has driven the agent yet.
+
+### 2026-12-28 — Test generated web apps in a real browser
+
+- Changed: the tester agent now writes test files, not only a checklist: Playwright tests for Python web apps and plain pytest for other Python projects. Web apps run in a second container (`sandbox/web`) with Chromium, Flask, FastAPI and Django, under the same restrictions as the first: no network, read-only disk, no privileges. Chromium's own inner sandbox is off, as usual in containers; the container is the boundary.
+- Changed: a test file that is broken itself goes back to the tester once instead of to the code generator, and is then left out. A library that the container lacks makes the project unverified and is named, instead of using up repair attempts. Repairs can no longer change the tester's files.
+- Fixed: the test container ran pytest from the wrong root folder, so files with import errors were reported as `../../dev` instead of by name.
+- Validation: 268 tests passed locally. 22 opt-in container tests also passed against real Docker: 4 in the first container and 18 in the browser container, covering a real bug found and repaired, Flask, FastAPI and Django, no internet access, and no container left behind. GitHub runs both sets on every pull request.
+- Follow-up: no live model has written these tests yet.
+
+### 2026-12-28 — Use free Cloudflare and OpenRouter models
+
+- Changed: added Cloudflare Workers AI as a provider. The defaults are now GPT-OSS 120B (supervisor, context), Qwen 3.8 27B (code generator) and GLM 5.3 (reviewer, tester), replacing the retired Gemini 2.5 Flash and Groq names that no longer match Groq's list. The context agent is skipped when no readable source was uploaded. Qwen uses low thinking for first drafts and medium for repairs.
+- Changed: used-up daily allowances, blocked privacy settings, refused keys and cut-off replies now have their own messages, and none of them is retried. JSON is accepted when a model adds thinking text or code fences around it. Values ending in `_API_TOKEN` are redacted like keys.
+- Validation: 237 tests passed and four opt-in Docker tests skipped locally, including requests sent through the installed Cloudflare and OpenRouter adapters to a local stand-in server. CI now installs the provider libraries so these also run there. A sandbox package was built, installed and started on Windows.
+- Follow-up: no live model call has been made yet; it needs the owner's keys. Check JSON replies from all three models and the time Qwen takes to write a long reply.
+
 ### 2026-12-28 — Add staged CI/CD and branch rules
 
 - Changed: added the stages `dev`, `sandbox`, `staging` and `main` (prod), with a stage-order check, a Windows package per stage and a prod release that waits for the owner's approval. Contributors can push only to `feature/*` and `fix/*`. Dependabot now targets `dev`. See `CONTRIBUTING.md`; the branch rules are recorded in `.github/rulesets`.

@@ -35,9 +35,7 @@ def test_real_docker_cancellation():
 
 
 def test_real_docker_timeout(monkeypatch):
-    # Exercise the production bootstrap timeout path with a short test deadline.
-    import workbench.sandbox as module
-    monkeypatch.setattr(module, "_PYTEST_BOOTSTRAP", module._PYTEST_BOOTSTRAP.replace("timeout=60,", "timeout=1,"))
+    monkeypatch.setattr("workbench.sandbox.SANDBOX_TEST_TIMEOUT_SECONDS", 1)
     result = DockerTestSandbox(logging.getLogger("live-timeout")).run_python_tests({
         "tests/test_slow.py": "import time\ndef test_slow(): time.sleep(60)\n",
     })

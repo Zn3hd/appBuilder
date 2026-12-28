@@ -5,6 +5,7 @@ import importlib.resources
 import importlib.util
 import json
 import os
+import re
 import time
 import tomllib
 from pathlib import Path
@@ -27,6 +28,9 @@ _load_local_environment()
 ROLE_IDS = ("supervisor", "context", "code_generator", "reviewer", "tester")
 MAX_RATE_LIMIT_ATTEMPTS = 3
 RATE_LIMIT_BASE_DELAY_SECONDS = 1
+CLOUDFLARE_MAX_REPLY_TOKENS = 16_000
+# These accept a thinking level. Left alone, Qwen picks its highest and slowest one.
+CLOUDFLARE_THINKING_MODELS = ("@cf/qwen/qwen3.8", "@cf/openai/gpt-oss")
 
 PROVIDERS = {
     "ollama": {
@@ -34,6 +38,13 @@ PROVIDERS = {
         "credential_env": None,
         "integration": "langchain_ollama",
         "local": True,
+    },
+    "cloudflare": {
+        "label": "Cloudflare Workers AI",
+        "credential_env": "CLOUDFLARE_API_TOKEN",
+        "account_env": "CLOUDFLARE_ACCOUNT_ID",
+        "integration": "langchain_openai",
+        "local": False,
     },
     "gemini": {
         "label": "Google Gemini Flash",
@@ -64,7 +75,7 @@ def _read_defaults() -> dict[str, Any]:
 
 def redact_api_keys(value: str) -> str:
     for name, secret in os.environ.items():
-        if name.endswith("_API_KEY") and secret:
+        if name.endswith(("_API_KEY", "_API_TOKEN")) and secret:
             value = value.replace(secret, "[REDACTED]")
     return value
 
@@ -139,6 +150,12 @@ def fallback_ollama_model() -> str:
     return validate_model_name(model)
 
 
+def _missing_settings(provider: str) -> list[str]:
+    config = PROVIDERS[provider]
+    names = (config.get("account_env"), config["credential_env"])
+    return [str(name) for name in names if name and not os.environ.get(str(name))]
+
+
 def provider_options() -> list[dict[str, object]]:
     defaults = role_defaults()
     options = []
@@ -149,7 +166,7 @@ def provider_options() -> list[dict[str, object]]:
         )
         status = provider_status(provider, model)
         state_label = "local" if config["local"] else (
-            "key configured" if os.environ.get(str(config["credential_env"])) else "key missing"
+            "key missing" if _missing_settings(provider) else "key configured"
         )
         options.append({
             "id": provider,
@@ -169,14 +186,21 @@ def provider_status(provider: str, model: str | None = None) -> AIStatusResponse
     if model is None:
         raise ValueError("A model name is required.")
     selected_model = validate_model_name(model)
-    credential_env = config["credential_env"]
-    if credential_env is not None and not os.environ.get(credential_env):
+    missing = _missing_settings(provider)
+    problem = None
+    if missing:
+        noun = "variable is" if len(missing) == 1 else "variables are"
+        problem = f"The {' and '.join(missing)} environment {noun} not configured."
+    elif provider == "cloudflare" and not re.fullmatch(r"[0-9a-fA-F]{32}", os.environ["CLOUDFLARE_ACCOUNT_ID"]):
+        # The ID becomes part of the request address, so nothing else may get in.
+        problem = "CLOUDFLARE_ACCOUNT_ID must be the 32-character account ID from the Cloudflare dashboard."
+    if problem is not None:
         return AIStatusResponse(
             available=False,
             model_available=False,
             model=selected_model,
             url=str(config["label"]),
-            message=f"The {credential_env} environment variable is not configured.",
+            message=problem,
         )
     if importlib.util.find_spec(str(config["integration"])) is None:
         return AIStatusResponse(
@@ -230,7 +254,54 @@ def _is_rate_limit(error: Exception) -> bool:
 def _is_model_not_found(error: Exception) -> bool:
     status = _error_status(error)
     message = str(error).casefold()
-    return status == 404 or any(marker in message for marker in ("model_not_found", "model not found", "unknown model"))
+    return status == 404 or any(
+        marker in message
+        for marker in ("model_not_found", "model not found", "unknown model", "no such model")
+    )
+
+
+def _known_refusal(provider: str, error: Exception) -> str | None:
+    """Explain a refusal that waiting a few seconds cannot fix."""
+    config = PROVIDERS[provider]
+    # Some SDKs keep the provider's explanation in the body and out of str(error).
+    message = f"{error} {getattr(error, 'body', '')}".casefold()
+    if "daily free allocation" in message or "free-models-per-day" in message:
+        return (
+            f"The free allowance for {config['label']} is used up for today. It resets at 00:00 UTC. "
+            "Use Resume saved progress after that, or switch provider."
+        )
+    if provider == "openrouter" and "data policy" in message:
+        return (
+            "Your OpenRouter privacy settings do not allow this model. "
+            "Check them at https://openrouter.ai/settings/privacy."
+        )
+    if provider == "cloudflare" and "could not route" in message:
+        return "Cloudflare does not recognize the account. Check CLOUDFLARE_ACCOUNT_ID."
+    if config["credential_env"] and _error_status(error) in {401, 403}:
+        return f"{config['label']} refused the key. Check {config['credential_env']} and its permissions."
+    return None
+
+
+def _parse_json(content: str) -> Any:
+    """Read the reply, allowing for thinking text, code fences or a sentence around it."""
+    try:
+        return json.loads(content)
+    except json.JSONDecodeError:
+        text = content.lstrip()
+        if not text.startswith("{"):
+            text = text.partition("</think>")[2] or text
+        start = text.find("{")
+        if start < 0:
+            raise
+        return json.JSONDecoder().raw_decode(text, start)[0]
+
+
+def _reached_length_limit(response: Any) -> bool:
+    metadata = getattr(response, "response_metadata", None)
+    if not isinstance(metadata, dict):
+        return False
+    reason = metadata.get("finish_reason") or metadata.get("done_reason")
+    return str(reason).casefold() in {"length", "max_tokens"}
 
 
 def _response_tokens(response: Any, system_prompt: str, user_prompt: str, content: str) -> dict[str, int]:
@@ -259,6 +330,8 @@ class LangChainAIClient:
         self.provider = provider
         self.model_name = model_name
         self.chat_model = chat_model
+        # "low", "medium" and so on, or None when the model has no such setting.
+        self.thinking: str | None = None
         self.last_usage = {"input_tokens": 0, "output_tokens": 0}
 
     def get_status(self) -> AIStatusResponse:
@@ -294,12 +367,14 @@ class LangChainAIClient:
         return response
 
     def _invoke(self, system_prompt: str, user_prompt: str) -> dict[str, object]:
+        # The OpenRouter SDK otherwise enables its own long retry loop,
+        # even when ChatOpenRouter.max_retries is zero.
+        options: dict[str, Any] = {"retries": None} if self.provider == "openrouter" else {}
+        if self.thinking is not None:
+            options["reasoning_effort"] = self.thinking
         response = None
         for attempt in range(MAX_RATE_LIMIT_ATTEMPTS):
             try:
-                # The OpenRouter SDK otherwise enables its own long retry loop,
-                # even when ChatOpenRouter.max_retries is zero.
-                options = {"retries": None} if self.provider == "openrouter" else {}
                 response = self.chat_model.invoke([
                     ("system", system_prompt),
                     ("human", user_prompt),
@@ -310,6 +385,9 @@ class LangChainAIClient:
                     raise AIServiceUnavailableError(
                         f"The {PROVIDERS[self.provider]['label']} request timed out. Try again or switch provider."
                     ) from None
+                refusal = _known_refusal(self.provider, error)
+                if refusal is not None:
+                    raise AIServiceUnavailableError(refusal) from None
                 if _is_rate_limit(error):
                     if attempt + 1 < MAX_RATE_LIMIT_ATTEMPTS:
                         time.sleep(RATE_LIMIT_BASE_DELAY_SECONDS * (2 ** attempt))
@@ -337,8 +415,13 @@ class LangChainAIClient:
         content = redact_api_keys(content)
         self.last_usage = _response_tokens(response, system_prompt, user_prompt, content)
         try:
-            result = json.loads(content)
+            result = _parse_json(content)
         except json.JSONDecodeError as error:
+            if _reached_length_limit(response):
+                raise AIResponseError(
+                    f"The {PROVIDERS[self.provider]['label']} reply hit its length limit before it was complete. "
+                    "Try a smaller project, or choose another model for this role."
+                ) from error
             raise AIResponseError("The selected AI provider did not return valid JSON.") from error
         if not isinstance(result, dict):
             raise AIResponseError("The selected AI provider did not return a JSON object.")
@@ -355,6 +438,7 @@ def create_provider_client(provider: str, model: str | None = None) -> LangChain
     if not status.available:
         raise AIServiceUnavailableError(status.message)
 
+    thinking = None
     if provider == "ollama":
         chat_model_class = getattr(importlib.import_module("langchain_ollama"), "ChatOllama")
         chat_model = chat_model_class(
@@ -371,8 +455,34 @@ def create_provider_client(provider: str, model: str | None = None) -> LangChain
     elif provider == "groq":
         chat_model_class = getattr(importlib.import_module("langchain_groq"), "ChatGroq")
         chat_model = chat_model_class(model=selected_model, temperature=0, timeout=timeout, max_retries=0)
+    elif provider == "cloudflare":
+        chat_model_class = getattr(importlib.import_module("langchain_openai"), "ChatOpenAI")
+        thinking = "low" if selected_model.startswith(CLOUDFLARE_THINKING_MODELS) else None
+        # Qwen's published settings for thinking mode; it repeats itself at zero.
+        sampling = (
+            {"temperature": 1, "top_p": 0.95}
+            if selected_model.startswith("@cf/qwen/")
+            else {"temperature": 0}
+        )
+        chat_model = chat_model_class(
+            model=selected_model,
+            base_url=(
+                "https://api.cloudflare.com/client/v4/accounts/"
+                f"{os.environ['CLOUDFLARE_ACCOUNT_ID']}/ai/v1"
+            ),
+            api_key=os.environ["CLOUDFLARE_API_TOKEN"],
+            timeout=timeout,
+            max_retries=0,
+            max_tokens=CLOUDFLARE_MAX_REPLY_TOKENS,
+            use_responses_api=False,
+            # As a named option, the SDK raises on a cut-off reply and loses its token count.
+            extra_body={"response_format": {"type": "json_object"}},
+            **sampling,
+        )
     else:
         chat_model_class = getattr(importlib.import_module("langchain_openrouter"), "ChatOpenRouter")
         # The OpenRouter integration uses milliseconds; other adapters use seconds.
         chat_model = chat_model_class(model=selected_model, temperature=0, timeout=max(1, int(timeout * 1000)), max_retries=0)
-    return LangChainAIClient(provider, selected_model, chat_model)
+    client = LangChainAIClient(provider, selected_model, chat_model)
+    client.thinking = thinking
+    return client
