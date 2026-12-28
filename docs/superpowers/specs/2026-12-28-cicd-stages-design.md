@@ -50,7 +50,7 @@ feature/* or fix/*  ->  dev  ->  sandbox  ->  staging  ->  main (prod)
 | Force-push or delete a stage branch | rejected | rejected |
 | Merge a pull request with failing tests or a skipped stage | blocked | blocked |
 | Merge a pull request without the owner's approval | blocked | own pull requests allowed |
-| Create, move or delete a `v*` release tag by hand | rejected | allowed |
+| Move or delete a `v*` release tag | rejected | allowed |
 
 **Allowed pull requests:** `feature/*`, `fix/*` and Dependabot branches into
 `dev`; `dev` into `sandbox`; `sandbox` into `staging`; `staging` into `main`.
@@ -87,3 +87,6 @@ open ones are redirected there.
   default branch and must be redirected by hand.
 - The rules prevent mistakes. Someone with write access can still run their own
   workflow code on a feature branch, so no secrets are stored in the repository.
+- GitHub does not let its own automation bypass a rule against creating tags on
+  a personal repository. A contributor could therefore create a `v*` tag or a
+  release by hand. The alternative was a stored write key, which is riskier.
