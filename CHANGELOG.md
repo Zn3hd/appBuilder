@@ -4,6 +4,14 @@ This file is the compact continuity record for ongoing development. Add an entry
 
 When resuming work, read this file and `TODO.md` first, then inspect only the relevant code and Git diff. Do not use this log as a substitute for source code or test results.
 
+### 2026-12-28 — Test generated web apps in a real browser
+
+- Changed: the tester agent now writes test files, not only a checklist: Playwright tests for Python web apps and plain pytest for other Python projects. Web apps run in a second container (`sandbox/web`) with Chromium, Flask, FastAPI and Django, under the same restrictions as the first: no network, read-only disk, no privileges. Chromium's own inner sandbox is off, as usual in containers; the container is the boundary.
+- Changed: a test file that is broken itself goes back to the tester once instead of to the code generator, and is then left out. A library that the container lacks makes the project unverified and is named, instead of using up repair attempts. Repairs can no longer change the tester's files.
+- Fixed: the test container ran pytest from the wrong root folder, so files with import errors were reported as `../../dev` instead of by name.
+- Validation: 268 tests passed locally. 22 opt-in container tests also passed against real Docker: 4 in the first container and 18 in the browser container, covering a real bug found and repaired, Flask, FastAPI and Django, no internet access, and no container left behind. GitHub runs both sets on every pull request.
+- Follow-up: no live model has written these tests yet.
+
 ### 2026-12-28 — Use free Cloudflare and OpenRouter models
 
 - Changed: added Cloudflare Workers AI as a provider. The defaults are now GPT-OSS 120B (supervisor, context), Qwen 3.8 27B (code generator) and GLM 5.3 (reviewer, tester), replacing the retired Gemini 2.5 Flash and Groq names that no longer match Groq's list. The context agent is skipped when no readable source was uploaded. Qwen uses low thinking for first drafts and medium for repairs.

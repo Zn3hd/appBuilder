@@ -2,6 +2,7 @@
 from __future__ import annotations
 from pathlib import PurePosixPath
 from workbench.diagnostics import Diagnostic
+from workbench.project_tests import is_test_file
 
 MAX_RUNTIME_REPAIRS = 3
 
@@ -12,12 +13,6 @@ def _is_verification_control(path: str) -> bool:
     }
 
 
-def _is_test_file(path: str) -> bool:
-    parts = PurePosixPath(path.casefold()).parts
-    return ("tests" in parts[:-1] or parts[-1].startswith("test_")
-            or parts[-1].endswith("_test.py"))
-
-
 def protected_verification_changes(before: dict[str, str], after: dict[str, str]) -> list[str]:
     """Keep existing checks intact and reject new controls that could disable them.
 
@@ -26,7 +21,7 @@ def protected_verification_changes(before: dict[str, str], after: dict[str, str]
     """
     changed = {
         path for path, content in before.items()
-        if (_is_test_file(path) or _is_verification_control(path)) and after.get(path) != content
+        if (is_test_file(path) or _is_verification_control(path)) and after.get(path) != content
     }
     changed.update(path for path in after if path not in before and _is_verification_control(path))
     return sorted(changed)

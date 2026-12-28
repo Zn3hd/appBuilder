@@ -14,6 +14,8 @@ stage.json shows which version and stage this is. Sandbox and staging builds
 keep their own data, so they never touch the data of the prod version.
 
 Optional: to run the tests of generated Python projects, install Docker Desktop
-and run this once in this folder:
+and run these once in this folder. The second one is for web apps, which are
+tested in a real browser. Together they need about 2 GB of disk space:
 
   docker build --tag ai-workbench-python-sandbox:1 sandbox
+  docker build --tag ai-workbench-web-sandbox:1 sandbox/web
