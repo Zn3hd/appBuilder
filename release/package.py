@@ -41,13 +41,16 @@ def build_wheel(version: str, work: Path, target: Path) -> Path:
     return next(target.glob("*.whl"))
 
 
-def resolved_dependencies(wheel: Path) -> str:
+def resolved_dependencies(wheel: Path, work: Path) -> str:
     """Return the exact dependency versions pip chooses, without installing them."""
-    report = json.loads(subprocess.run(
+    # A file, not stdout: pip cannot print every author name on a Windows console.
+    report_file = work / "report.json"
+    subprocess.run(
         [sys.executable, "-m", "pip", "install", "--quiet", "--disable-pip-version-check",
-         "--dry-run", "--ignore-installed", "--report", "-", f"{wheel}[providers]"],
-        check=True, capture_output=True, text=True, encoding="utf-8",
-    ).stdout)
+         "--dry-run", "--ignore-installed", "--report", report_file, f"{wheel}[providers]"],
+        check=True,
+    )
+    report = json.loads(report_file.read_text(encoding="utf-8"))
     packages = [item["metadata"] for item in report["install"]]
     return "".join(sorted(
         f"{package['name']}=={package['version']}\n"
@@ -61,7 +64,7 @@ def build(stage: str, version: str, out: Path) -> Path:
     folder.mkdir(parents=True)
     with tempfile.TemporaryDirectory() as temporary:
         wheel = build_wheel(version, Path(temporary), folder)
-        constraints = resolved_dependencies(wheel)
+        constraints = resolved_dependencies(wheel, Path(temporary))
     (folder / "constraints.txt").write_text(constraints, encoding="utf-8")
     (folder / "stage.json").write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
     for name in ("start.ps1", "start.cmd", "README.txt"):
