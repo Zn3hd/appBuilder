@@ -34,8 +34,7 @@ feature/* or fix/*  ->  dev  ->  sandbox  ->  staging  ->  main (prod)
    git push -u origin feature/short-name
    ```
 
-4. Open the pull request and **set the base branch to `dev`**. GitHub suggests
-   `main` first.
+4. Open the pull request into `dev`, which GitHub suggests by itself.
 
 It can be merged when `tests` and `stage-order` pass and the owner has approved.
 The owner is asked to review automatically, and only their approval counts.
@@ -60,7 +59,7 @@ rest is advice: it can be wrong, and it neither approves nor blocks anything.
   bypass the approval rule when you merge. Failing tests still block the merge.
 - **AI review:** it uses free OpenRouter models, at least one of the 50 free requests a
   day for each push. Its key is `OPENROUTER_API_KEY` under Settings > Environments >
-  **ai-review**. GitHub runs the copy of the job that is on the default branch.
+  **ai-review**. GitHub runs the copy of the job that is on `dev`.
   Pull requests from forks and Dependabot are not reviewed. To change what it looks
   for, edit `.github/scripts/ai_review_prompt.md`.
 - **Promote a stage:** open a pull request from `dev` to `sandbox`, then
@@ -71,6 +70,9 @@ rest is advice: it can be wrong, and it neither approves nor blocks anything.
   **Review deployments**, then approve. The release appears under Releases.
 - **Version numbers:** the last number goes up by itself. For a bigger step,
   change `version` in `pyproject.toml`, for example to `0.2.0`.
-- **Security updates:** Dependabot opens these against `main`. Change the base to `dev`.
+- **Default branch:** it is `dev`, so new pull requests and Dependabot updates go there.
+  The AI review runs from the default branch too. Prod releases still come from `main`.
+- **CodeQL:** GitHub scans each pull request for security problems. Turn it on or off
+  under Settings > Advanced Security.
 - **Branch rules:** the files in `.github/rulesets` are a record of the rules.
   Editing them does not change GitHub; do that under Settings > Rules.
