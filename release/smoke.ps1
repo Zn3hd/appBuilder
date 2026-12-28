@@ -36,6 +36,8 @@ try {
         $status = (Invoke-WebRequest "$url$path" -UseBasicParsing -TimeoutSec 30).StatusCode
         if ($status -ne 200) { throw "$path returned $status." }
     }
+    & "$copy\.venv\Scripts\python.exe" -c 'from workbench import repair_agent as agent; assert agent.installed(); agent._mini_swe_agent()'
+    if ($LASTEXITCODE -ne 0) { throw 'The repair agent cannot be used in this package.' }
     $database = Join-Path $local "$($build.dataFolder)\workbench.sqlite3"
     if (-not (Test-Path -LiteralPath $database)) { throw "No data was written to $database." }
     if (Test-Path -LiteralPath $decoy) { throw 'The build used a data folder that belongs to another copy.' }

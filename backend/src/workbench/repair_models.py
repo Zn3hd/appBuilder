@@ -1,5 +1,13 @@
 """Persistent audit records for supervised correction attempts."""
+from typing import Literal
+
 from pydantic import BaseModel, Field
+
+class RepairStep(BaseModel):
+    thought: str
+    command: str
+    exit_code: int | None = None
+
 
 class RepairAttempt(BaseModel):
     attempt: int = Field(ge=1)
@@ -10,6 +18,8 @@ class RepairAttempt(BaseModel):
     test_status: str
     summary: str
     error: str | None = None
+    method: Literal["rewrite", "agent"] = "rewrite"
+    steps: list[RepairStep] = Field(default_factory=list)
 
 
 def finish_pending_repairs(history: list[dict], outcome: str, error: str | None = None) -> list[dict]:

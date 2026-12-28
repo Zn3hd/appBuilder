@@ -56,7 +56,8 @@ def _limits(kind: ProjectKind) -> _Limits:
                    SANDBOX_TEST_TIMEOUT_SECONDS, SANDBOX_TIMEOUT_SECONDS)
 
 
-def _source(name: str) -> str:
+def container_source(name: str) -> str:
+    """The text of a file that runs inside the container, not here."""
     return importlib.resources.files("workbench").joinpath(name).read_text(encoding="utf-8")
 
 
@@ -86,47 +87,14 @@ class DockerTestSandbox:
             if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/:@-]*", name):
                 raise ValueError("The sandbox image must be a local image name, not a command or argument list.")
 
-    def run_python_tests(
-        self,
-        files: dict[str, str],
-        cancelled: Callable[[], bool] | None = None,
-    ) -> SandboxTestResult:
-        test_files = [
-            path
-            for path in files
-            if path.casefold().endswith(".py") and is_test_file(path)
-        ]
-        if not test_files:
-            return SandboxTestResult(
-                status="not_run",
-                summary="No Python test files were generated; sandbox tests were not run.",
-            )
+    def executable(self) -> str | None:
+        return shutil.which(self.runtime)
 
-        executable = shutil.which(self.runtime)
-        if executable is None:
-            return SandboxTestResult(
-                status="not_run",
-                summary=f"Python tests were not run: container runtime '{self.runtime}' is not installed.",
-            )
-
-        kind = project_kind(files)
+    def container_options(self, kind: ProjectKind) -> tuple[list[str], str]:
+        """The restrictions that every container for generated code gets, and its image."""
         limits = _limits(kind)
-        image = self.web_image if kind == "web" else self.image
-        archive_buffer = BytesIO()
-        with zipfile.ZipFile(archive_buffer, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-            for path, content in files.items():
-                archive.writestr(path, content)
-        payload = archive_buffer.getvalue()
-
-        container_name = f"ai-workbench-test-{uuid4().hex}"
-        command = [
-            executable,
-            "run",
-            "--rm",
-            "--interactive",
+        return [
             "--pull=never",
-            "--name",
-            container_name,
             "--network=none",
             "--read-only",
             "--cap-drop=ALL",
@@ -143,13 +111,56 @@ class DockerTestSandbox:
             "/work:rw,noexec,nosuid,nodev,size=128m,mode=1777",
             "--workdir",
             "/work",
+        ], self.web_image if kind == "web" else self.image
+
+    def run_python_tests(
+        self,
+        files: dict[str, str],
+        cancelled: Callable[[], bool] | None = None,
+    ) -> SandboxTestResult:
+        test_files = [
+            path
+            for path in files
+            if path.casefold().endswith(".py") and is_test_file(path)
+        ]
+        if not test_files:
+            return SandboxTestResult(
+                status="not_run",
+                summary="No Python test files were generated; sandbox tests were not run.",
+            )
+
+        executable = self.executable()
+        if executable is None:
+            return SandboxTestResult(
+                status="not_run",
+                summary=f"Python tests were not run: container runtime '{self.runtime}' is not installed.",
+            )
+
+        kind = project_kind(files)
+        limits = _limits(kind)
+        options, image = self.container_options(kind)
+        archive_buffer = BytesIO()
+        with zipfile.ZipFile(archive_buffer, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            for path, content in files.items():
+                archive.writestr(path, content)
+        payload = archive_buffer.getvalue()
+
+        container_name = f"ai-workbench-test-{uuid4().hex}"
+        command = [
+            executable,
+            "run",
+            "--rm",
+            "--interactive",
+            "--name",
+            container_name,
+            *options,
             image,
             "python",
             "-c",
-            _source("sandbox_runner.py"),
+            container_source("sandbox_runner.py"),
             kind,
             str(limits.test_seconds),
-            _source("sandbox_checks.py"),
+            container_source("sandbox_checks.py"),
         ]
         started = monotonic()
         output = bytearray()
@@ -194,14 +205,14 @@ class DockerTestSandbox:
                 sleep(0.2)
 
             if timed_out or cancelled_run:
-                self._stop_container(executable, container_name)
+                self.remove_container(executable, container_name)
                 process.kill()
                 process.wait()
             reader.join(timeout=2)
         except (OSError, subprocess.SubprocessError) as error:
             self.logger.warning("Sandbox test runner unavailable: %s", error)
             if process is not None and process.poll() is None:
-                self._stop_container(executable, container_name)
+                self.remove_container(executable, container_name)
                 process.kill()
                 process.wait()
             return SandboxTestResult(
@@ -304,7 +315,7 @@ class DockerTestSandbox:
             text = "[Earlier sandbox output truncated.]\n" + text
         return text
 
-    def _stop_container(self, executable: str, container_name: str) -> None:
+    def remove_container(self, executable: str, container_name: str) -> None:
         try:
             subprocess.run(
                 [executable, "rm", "--force", container_name],

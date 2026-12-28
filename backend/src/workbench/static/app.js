@@ -287,6 +287,22 @@ function updateRunView(run) {
   for (const repair of repairs) {
     const item = document.createElement("li");
     item.textContent = `Attempt ${repair.attempt}: ${repair.category} — ${repair.outcome}; test: ${repair.test_status}; changed: ${(repair.modified_files || []).join(", ") || "none"}. ${repair.error || repair.summary || ""}`;
+    if (repair.steps?.length) {
+      const details = document.createElement("details");
+      const summary = document.createElement("summary");
+      summary.textContent = `Repair agent: ${repair.steps.length} step${repair.steps.length === 1 ? "" : "s"}`;
+      const steps = document.createElement("ol");
+      for (const step of repair.steps) {
+        const line = document.createElement("li");
+        const command = document.createElement("code");
+        command.textContent = step.command;
+        const failed = step.exit_code ? ` (exit code ${step.exit_code})` : "";
+        line.append(`${step.thought} `, command, failed);
+        steps.append(line);
+      }
+      details.append(summary, steps);
+      item.append(details);
+    }
     repairList.append(item);
   }
 

@@ -23,7 +23,8 @@ to prod. See [CONTRIBUTING.md](CONTRIBUTING.md) before pushing a change.
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
-python -m pip install -e ".[dev,providers]"
+python -m pip install -e ".[dev,providers,agent]"
+python -m pip install --no-deps -r release/repair-agent.txt
 python -m uvicorn workbench.main:app --app-dir backend/src --host 127.0.0.1 --port 8765 --reload
 ```
 
@@ -91,6 +92,10 @@ Built-in deployment packaging profiles are Local Python 3.12, macOS application 
 The supervisor analyzes the requirements using its selected model. After plan approval, context selection, code generation, independent review, and tester agents run sequentially with their respective provider/model settings. The result is a ZIP containing generated source, target packaging files when a built-in profile is selected, a verification plan, and an agent report with role provider/model choices, any local fallback used, approximate token usage, and target-specific package checks. These checks validate required entry points and template presence; they do not build or launch the generated application. ZIP source is read as selected text context and is never extracted into a runnable directory. Generated paths are validated and executable/shell-script files and common credential files are rejected. Python and JSON syntax are checked without execution. If generated Python tests are present and the configured trusted local container image is available, pytest runs inside a network-disabled, read-only-root container with no host mounts, dropped Linux capabilities, a non-root user, PID/memory/CPU/tmpfs limits, and a 60-second test timeout (90 seconds overall). Python web apps use a second container with the same restrictions, a headless Chromium and more room (1.5 GB of memory and 150 seconds of tests, 210 overall). It starts the app with `python main.py`, waits until it answers, and runs the tests against it. No image is pulled automatically. If the container runtime or image is unavailable, the report explicitly says tests were not run. Tests in other languages are not run by this Python sandbox. Generated code remains untrusted; inspect generated source and packaging instructions before building or deploying, and do not treat these checks as a production safety certification.
 
 The tester agent writes the test files as well as the checklist: [Playwright](https://playwright.dev/python/) browser tests for Python web apps, and plain pytest files for other Python projects. They are added under `tests/`, and repairs cannot change them. If a test file is itself broken, the tester gets one chance to correct it. If that fails, the file is left out and the project is reported as unverified.
+
+When tests fail, a repair agent ([mini-SWE-agent](https://mini-swe-agent.com/)) fixes the code. It works like a developer in a terminal: it reads files, edits them and runs the tests, one command at a time. Its commands run only inside a test container with the restrictions above, never on your computer. It uses the code generator's model and stops after 15 steps or 10 minutes. The workbench doesn't rely on what the agent says: it restores any test files the agent changed, reviews the code, and runs the tests again in a fresh container. The repair history lists each step.
+
+Without Docker or the second install command above, the code generator rewrites the project instead. To always do that, set `AI_WORKBENCH_REPAIR_AGENT=off`. The second command uses `--no-deps` because the workbench needs only part of mini-SWE-agent; the full install adds about 50 packages that it doesn't use.
 
 To build the local test images, install Docker Desktop (or a compatible Docker CLI/runtime) and run from the repository root:
 

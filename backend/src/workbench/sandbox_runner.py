@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+import signal
 import subprocess
 import sys
 import time
@@ -106,7 +107,7 @@ def answers(port):
 
 
 def start_app(environment):
-    """Start `python main.py` and return the port it answers on, or None with the reason printed."""
+    """Start `python main.py`. Returns the process and its port, or no port with the reason printed."""
     with APP_LOG.open("wb") as log:
         process = subprocess.Popen(
             [sys.executable, "-u", "main.py"], cwd=WORKSPACE, env={**environment, "PORT": "8000"},
@@ -116,13 +117,13 @@ def start_app(environment):
     while time.monotonic() < deadline:
         for port in listening_ports():
             if answers(port):
-                return port
+                return process, port
         if process.poll() is not None:
             print(f"The web app did not start: `python main.py` ended with exit code {process.returncode}.")
-            return None
+            return process, None
         time.sleep(0.2)
     print(f"The web app did not start: nothing answered on PORT 8000 within {APP_START_SECONDS} seconds.")
-    return None
+    return process, None
 
 
 def run_tests(arguments, environment, seconds):
@@ -139,8 +140,13 @@ def run_tests(arguments, environment, seconds):
     return "passed" if result.returncode == 0 else "failed", result.stdout.decode("utf-8", errors="replace")
 
 
-def main(kind, seconds, checks_source):
-    unpack(sys.stdin.buffer.read(MAX_INPUT_BYTES + 1))
+def prepare(payload, checks_source):
+    unpack(payload)
+    CHECKS.mkdir(exist_ok=True)
+    (CHECKS / "sandbox_checks.py").write_text(checks_source, encoding="utf-8")
+
+
+def main(kind, seconds, selection=()):
     for library in ("pytest", "playwright") if kind == "web" else ("pytest",):
         if importlib.util.find_spec(library) is None:
             print(f"{library} is not installed in the configured sandbox image.")
@@ -148,19 +154,25 @@ def main(kind, seconds, checks_source):
             raise SystemExit(125)
 
     print("AI_WORKBENCH_TEST_STARTED", flush=True)
-    CHECKS.mkdir()
-    (CHECKS / "sandbox_checks.py").write_text(checks_source, encoding="utf-8")
+    BROKEN_TESTS.unlink(missing_ok=True)
     environment = {
         name: os.environ[name] for name in ("PATH", "PLAYWRIGHT_BROWSERS_PATH") if name in os.environ
     }
     environment.update(HOME="/tmp", PYTEST_DISABLE_PLUGIN_AUTOLOAD="1", PYTHONDONTWRITEBYTECODE="1")
 
-    status, output, arguments = "failed", "", []
-    port = start_app(environment) if kind == "web" else None
-    if port is not None:
-        arguments = ["-p", "playwright", "-o", f"base_url=http://localhost:{port}"]
-    if kind != "web" or port is not None:
-        status, output = run_tests(arguments, environment, seconds)
+    status, output, arguments = "failed", "", list(selection)
+    app, port = start_app(environment) if kind == "web" else (None, None)
+    try:
+        if port is not None:
+            arguments += ["-p", "playwright", "-o", f"base_url=http://localhost:{port}"]
+        if kind != "web" or port is not None:
+            status, output = run_tests(arguments, environment, seconds)
+    finally:
+        if app is not None:
+            try:
+                os.killpg(app.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
     if kind == "web" and status != "passed" and app_log():
         output = f"Messages from the app:\n{app_log()}\n\n{output}"
     print(output[-60_000:])
@@ -173,4 +185,8 @@ def main(kind, seconds, checks_source):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1], float(sys.argv[2]), sys.argv[3])
+    if sys.argv[0] == "-c":  # Sent as text, with the project on stdin. Otherwise both are already here.
+        prepare(sys.stdin.buffer.read(MAX_INPUT_BYTES + 1), sys.argv[3])
+        main(sys.argv[1], float(sys.argv[2]))
+    else:
+        main(sys.argv[1], float(sys.argv[2]), sys.argv[3:])

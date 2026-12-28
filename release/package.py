@@ -47,7 +47,7 @@ def resolved_dependencies(wheel: Path, work: Path) -> str:
     report_file = work / "report.json"
     subprocess.run(
         [sys.executable, "-m", "pip", "install", "--quiet", "--disable-pip-version-check",
-         "--dry-run", "--ignore-installed", "--report", report_file, f"{wheel}[providers]"],
+         "--dry-run", "--ignore-installed", "--report", report_file, f"{wheel}[providers,agent]"],
         check=True,
     )
     report = json.loads(report_file.read_text(encoding="utf-8"))
@@ -67,7 +67,7 @@ def build(stage: str, version: str, out: Path) -> Path:
         constraints = resolved_dependencies(wheel, Path(temporary))
     (folder / "constraints.txt").write_text(constraints, encoding="utf-8")
     (folder / "stage.json").write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
-    for name in ("start.ps1", "start.cmd", "README.txt"):
+    for name in ("start.ps1", "start.cmd", "README.txt", "repair-agent.txt"):
         shutil.copy(ROOT / "release" / name, folder)
     shutil.copy(ROOT / ".env.example", folder)
     shutil.copytree(ROOT / "sandbox", folder / "sandbox")

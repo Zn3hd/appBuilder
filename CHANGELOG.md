@@ -4,6 +4,15 @@ This file is the compact continuity record for ongoing development. Add an entry
 
 When resuming work, read this file and `TODO.md` first, then inspect only the relevant code and Git diff. Do not use this log as a substitute for source code or test results.
 
+### 2026-12-28 — Repair failing tests with mini-SWE-agent
+
+- Changed: when tests fail, mini-SWE-agent now fixes the code step by step inside a test container instead of rewriting the whole project from shortened files. It uses the code generator's model, with limits of 15 steps, 10 minutes and 60 seconds per command. Token budgets, redaction and cancellation apply to every step. Finished repairs are saved, so resuming a run doesn't pay for them again. The repair history shows each step.
+- Safety: the agent's own claim of success is never used. Changed test files are restored, the result goes through the same file checks and review as before, and the tests run again in a fresh container.
+- Fallback: the full rewrite is still used without Docker, without the package, or with `AI_WORKBENCH_REPAIR_AGENT=off`.
+- Packaging: `mini-swe-agent==3.1.0` is installed with `--no-deps` (`release/repair-agent.txt`). The new `agent` extra holds the three small libraries that its agent loop needs. A normal install would add about 50 more packages, including `litellm`, which the workbench doesn't use.
+- Validation: 288 tests passed locally. Five opt-in container tests also passed against real Docker, including a broken web app that was repaired and then verified in the browser. They also check that the repair container has no network, a read-only disk and no privileges, and that none is left behind. A sandbox package was built, installed and started on Windows; `release/smoke.ps1` now also checks that the repair agent is usable in it.
+- Follow-up: the repairs in these tests use scripted replies. No live model has driven the agent yet.
+
 ### 2026-12-28 — Test generated web apps in a real browser
 
 - Changed: the tester agent now writes test files, not only a checklist: Playwright tests for Python web apps and plain pytest for other Python projects. Web apps run in a second container (`sandbox/web`) with Chromium, Flask, FastAPI and Django, under the same restrictions as the first: no network, read-only disk, no privileges. Chromium's own inner sandbox is off, as usual in containers; the container is the boundary.

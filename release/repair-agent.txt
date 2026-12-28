@@ -1,0 +1,4 @@
+# The repair agent uses only the agent loop of mini-SWE-agent. Install it with --no-deps: its other
+# 50 or so packages are for features that the workbench does not use. What the loop needs is in the
+# "agent" extra in pyproject.toml.
+mini-swe-agent==3.1.0

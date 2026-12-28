@@ -34,7 +34,8 @@ jobs:
         with:
           python-version: '${{ matrix.python }}'
       # The provider libraries are included so their real adapters are tested.
-      - run: python -m pip install -e '.[dev,providers]'
+      - run: python -m pip install -e '.[dev,providers,agent]'
+      - run: python -m pip install --no-deps -r release/repair-agent.txt
       - run: python -m pytest -q
       - run: node --check backend/src/workbench/static/app.js
 
@@ -60,9 +61,11 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
-      - run: python -m pip install -e '.[dev]'
+      - run: python -m pip install -e '.[dev,agent]'
+      - run: python -m pip install --no-deps -r release/repair-agent.txt
+      - run: docker build -t ai-workbench-python-sandbox:1 sandbox
       - run: docker build -t ai-workbench-web-sandbox:1 sandbox/web
-      - run: python -m pytest -q tests/test_live_web_sandbox.py
+      - run: python -m pytest -q tests/test_live_web_sandbox.py tests/test_live_repair_agent.py
         env:
           WORKBENCH_LIVE_WEB_SANDBOX: '1'
 

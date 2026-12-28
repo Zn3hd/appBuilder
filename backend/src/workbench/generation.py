@@ -48,10 +48,11 @@ from workbench.ai_providers import (
     role_defaults,
     validate_model_name,
 )
+from workbench import repair_agent
 from workbench.project_tests import HOW_TO_RUN, TEST_INSTRUCTIONS, project_kind
 from workbench.sandbox import WEB_LIBRARIES, DockerTestSandbox, SandboxTestResult
-from workbench.correction import CorrectionController, protected_verification_changes
-from workbench.diagnostics import classify_failure
+from workbench.correction import CorrectionController, protected_verification_changes, restore_protected
+from workbench.diagnostics import Diagnostic, classify_failure
 from workbench.repair_models import RepairAttempt, finish_pending_repairs
 from workbench.budgets import BudgetExceededError, BudgetLedger, positive_setting
 from workbench.checkpoints import checkpoint_key, read_checkpoint, write_checkpoint
@@ -1267,11 +1268,7 @@ class GenerationService:
             )
             self._require_worker_active(run_id, worker_attempt, "generating")
             files = self._validate_code_files(code.files)
-            packaging_profile, packaging_checks = _apply_packaging_template(
-                plan.deployment_target,
-                files,
-                application_id=str(uuid.uuid5(uuid.UUID(run_id), "inno-setup-app-id")),
-            )
+            packaging_profile, packaging_checks, packaging_files = self._package(plan, run_id, files)
             state = self._update(
                 run_dir,
                 state,
@@ -1313,10 +1310,7 @@ class GenerationService:
                 )
                 self._require_worker_active(run_id, worker_attempt, "generating")
                 candidate = self._validate_code_files(code.files)
-                packaging_profile, packaging_checks = _apply_packaging_template(
-                    plan.deployment_target, candidate,
-                    application_id=str(uuid.uuid5(uuid.UUID(run_id), "inno-setup-app-id")),
-                )
+                packaging_profile, packaging_checks, packaging_files = self._package(plan, run_id, candidate)
                 if protected_verification_changes(files, candidate):
                     raise GenerationError("Review repair attempted to alter protected tests or verification configuration.")
                 files = candidate
@@ -1415,26 +1409,31 @@ class GenerationService:
                     stage=f"Runtime repair attempt {attempt + 1}/{controller.max_attempts}: {diagnostic.category}.",
                     runtime_repair_history=runtime_history,
                 )
-                repair_prompt = (
-                    f"{code_prompt}\n\nCurrent candidate (untrusted):\n{self._serialize_files(files)}\n\n"
-                    f"Independent verification failure ({diagnostic.category}):\n"
-                    f"{failure_output[-12000:]}\n\n"
-                    "Return the COMPLETE corrected project as CodeOutput. Preserve all existing "
-                    "test files unchanged, do not weaken verification, and minimize changes. "
-                    f"{self._kept_tests_note(tester_files)}"
-                    "The supervisor will independently verify your result."
-                )
-                repaired = self._ask_agent(
-                    CODEGEN_PROMPT, repair_prompt, CodeOutput,
-                    role="code_generator", state=state, run_dir=run_dir, thinking="medium",
-                )
+                candidate = self._repair_with_agent(
+                    files, diagnostic, failure_output, state, run_dir, runtime_history)
+                if candidate is not None:
+                    # The packaging step below adds its own files again and refuses to replace any.
+                    candidate = {path: text for path, text in candidate.items() if path not in packaging_files}
+                    repaired = code.model_copy(update={
+                        "summary": f"{code.summary}\n\nThe repair agent corrected the source after a failed test."})
+                else:
+                    repair_prompt = (
+                        f"{code_prompt}\n\nCurrent candidate (untrusted):\n{self._serialize_files(files)}\n\n"
+                        f"Independent verification failure ({diagnostic.category}):\n"
+                        f"{failure_output[-12000:]}\n\n"
+                        "Return the COMPLETE corrected project as CodeOutput. Preserve all existing "
+                        "test files unchanged, do not weaken verification, and minimize changes. "
+                        f"{self._kept_tests_note(tester_files)}"
+                        "The supervisor will independently verify your result."
+                    )
+                    repaired = self._ask_agent(
+                        CODEGEN_PROMPT, repair_prompt, CodeOutput,
+                        role="code_generator", state=state, run_dir=run_dir, thinking="medium",
+                    )
+                    # The tester's files are not the generator's to change, so they are always put back.
+                    candidate = {**self._validate_code_files(repaired.files), **tester_files}
                 self._require_worker_active(run_id, worker_attempt, "generating")
-                # The tester's files are not the generator's to change, so they are always put back.
-                candidate = {**self._validate_code_files(repaired.files), **tester_files}
-                candidate_profile, candidate_checks = _apply_packaging_template(
-                    plan.deployment_target, candidate,
-                    application_id=str(uuid.uuid5(uuid.UUID(run_id), "inno-setup-app-id")),
-                )
+                candidate_profile, candidate_checks, candidate_packaging = self._package(plan, run_id, candidate)
                 changed = sorted(p for p in set(files) | set(candidate)
                                  if files.get(p) != candidate.get(p))
                 runtime_history[-1]["modified_files"] = changed
@@ -1455,7 +1454,8 @@ class GenerationService:
                 state = self._update(run_dir, state, expected_attempt_id=worker_attempt,
                                      runtime_repair_history=runtime_history)
                 files, review, code = candidate, candidate_review, repaired
-                packaging_profile, packaging_checks = candidate_profile, candidate_checks
+                packaging_profile, packaging_checks, packaging_files = (
+                    candidate_profile, candidate_checks, candidate_packaging)
             static_results.append({
                 "check": "Generated Python tests in isolated container",
                 "result": sandbox_tests.summary,
@@ -1512,6 +1512,103 @@ class GenerationService:
             return
         except Exception as error:
             self._fail(run_dir, state, error, worker_attempt)
+
+    @staticmethod
+    def _package(
+        plan: GenerationPlan, run_id: str, files: dict[str, str],
+    ) -> tuple[str, list[dict[str, str]], set[str]]:
+        """Add the packaging files to `files`. Also returns the names of the files that it added."""
+        own = set(files)
+        profile, checks = _apply_packaging_template(
+            plan.deployment_target, files,
+            application_id=str(uuid.uuid5(uuid.UUID(run_id), "inno-setup-app-id")),
+        )
+        # An added requirements.txt is only a starting point, so a repair may change it.
+        return profile, checks, set(files) - own - {"requirements.txt"}
+
+    def _repair_with_agent(
+        self,
+        files: dict[str, str],
+        diagnostic: Diagnostic,
+        failure_output: str,
+        state: dict[str, Any],
+        run_dir: Path,
+        history: list[dict[str, Any]],
+    ) -> dict[str, str] | None:
+        """Let the repair agent fix the project. Returns None if it is not available here."""
+        kind = project_kind(files)
+        if kind == "other" or not repair_agent.enabled():
+            return None
+        attempt_id = state["attempt_id"]
+
+        def check_active() -> None:
+            self._require_worker_active(state["id"], attempt_id, "generating")
+
+        # The failure's fingerprint, not its text: timings in the text change on every run.
+        key = checkpoint_key(
+            repair_agent.SYSTEM_PROMPT, json.dumps([files, diagnostic.fingerprint], sort_keys=True),
+            "repair_agent", {}, state["roles"]["code_generator"],
+        )
+        if state.get("resume_checkpoints"):
+            try:
+                saved = read_checkpoint(run_dir, key)
+            except (OSError, ValueError) as error:
+                raise GenerationError("A saved repair is invalid. Retry from the start instead of resuming.") from error
+            if saved is not None:
+                history[-1].update(method="agent", steps=saved["response"]["steps"])
+                with self._state_lock:
+                    check_active()
+                    current, _ = self._load(state["id"])
+                    self._update(run_dir, state, expected_attempt_id=attempt_id,
+                                 checkpoint_hits=current.get("checkpoint_hits", 0) + 1)
+                return saved["response"]["files"]
+
+        def show_progress(steps: list[dict[str, Any]]) -> None:
+            history[-1].update(method="agent", steps=steps)
+            self._update(
+                run_dir, state, expected_attempt_id=attempt_id, runtime_repair_history=history,
+                stage=f"Repair agent is working: step {len(steps)} of at most {repair_agent.MAX_STEPS}.",
+            )
+
+        container = None
+        try:
+            container = repair_agent.open_container(self.sandbox, files, kind, check_active)
+            result = repair_agent.repair(
+                lambda system, user: self._ask_role_json(
+                    system, user, role="code_generator", state=state, run_dir=run_dir,
+                    fixed_client=None, thinking="medium",
+                ),
+                container, failure=failure_output, paths=sorted(files), kind=kind,
+                check_active=check_active, on_step=show_progress,
+            )
+        except repair_agent.RepairUnavailable as error:
+            self.app_logger.warning("Repair agent unavailable, using a full rewrite: %s", error)
+            history[-1].update(method="rewrite", steps=[])
+            return None
+        finally:
+            if container is not None:
+                container.close()
+        repaired = self._accept_repair(files, result.files)
+        with self._state_lock:
+            check_active()
+            write_checkpoint(run_dir, key, {"files": repaired, "steps": result.steps}, state["roles"]["code_generator"])
+        return repaired
+
+    @staticmethod
+    def _accept_repair(before: dict[str, str], after: dict[str, str]) -> dict[str, str]:
+        """Keep the agent's source changes. Leave out its stray files and undo its changes to tests."""
+        kept: dict[str, str] = {}
+        for path, content in after.items():
+            if path not in before:
+                try:
+                    if _safe_relative_path(path).suffix.casefold() not in TEXT_SOURCE_SUFFIXES:
+                        continue
+                except GenerationError:
+                    continue
+            kept[path] = content
+        restored, _ = restore_protected(before, kept)
+        return GenerationService._validate_code_files(
+            [CodeFile(path=path, content=content) for path, content in restored.items()])
 
     def _write_tests(
         self,

@@ -34,7 +34,8 @@
 
 - [x] Add bounded independent-review repair and runtime correction loops (Phases 1–2).
 - [x] Correct sandbox cancellation, protect verification files during repairs, and persist terminal correction outcomes (Phase 3).
-- [ ] Verify the correction loop with live local Ollama and Docker, including cancellation and one intentionally failing Python test.
+- [x] Test generated web apps with Playwright, and repair failing tests with mini-SWE-agent inside the test container.
+- [ ] Verify the correction loop, including the repair agent, with live models and Docker, including cancellation and one intentionally failing Python test.
 - [x] Add provider budget preflight before generation-agent calls, with persistent reservations.
 - [x] Add validated model checkpoints, explicit resume and a durable serial job queue.
 - [x] Add Python 3.11/3.12 CI and opt-in real Docker regression coverage.
