@@ -4,6 +4,12 @@ This file is the compact continuity record for ongoing development. Add an entry
 
 When resuming work, read this file and `TODO.md` first, then inspect only the relevant code and Git diff. Do not use this log as a substitute for source code or test results.
 
+### 2026-12-28 — Add staged CI/CD and branch rules
+
+- Changed: added the stages `dev`, `sandbox`, `staging` and `main` (prod), with a stage-order check, a Windows package per stage and a prod release that waits for the owner's approval. Contributors can push only to `feature/*` and `fix/*`. Dependabot now targets `dev`. See `CONTRIBUTING.md`; the branch rules are recorded in `.github/rulesets`.
+- Validation: 210 tests passed and four opt-in Docker tests skipped locally. A sandbox package was installed, started and health-checked on Windows. Application code is unchanged.
+- Follow-up: the Dependabot setting takes effect once this reaches `main`.
+
 ### 2026-10-30 — Fix audited availability, request-origin and extraction issues
 
 - Changed: replaced per-request queue dispatch with one signalled worker; moved readiness and upload work into two bounded upload workers; extract documents once and run PDF/DOCX parsers in disposable processes with deadlines. Mixed PDFs OCR missing-text pages in order, with page, pixel and OCR-time limits and explicit failure reporting.
