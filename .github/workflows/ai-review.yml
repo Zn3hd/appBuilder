@@ -1,0 +1,44 @@
+name: AI review
+
+# "pull_request_target" always runs the copy of this file on the default branch, so a pull
+# request cannot change this job or read its key. That is only safe because the job never
+# checks out or runs the pull request's code. Keep it that way.
+on:
+  pull_request_target:
+    # "edited" covers a pull request whose base branch was corrected to dev.
+    types: [opened, reopened, synchronize, ready_for_review, edited]
+    branches: [dev]
+
+permissions:
+  checks: read
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: ai-review-${{ github.event.pull_request.number }}
+  # A new push replaces a running review. An edited title does not.
+  cancel-in-progress: ${{ github.event.action != 'edited' }}
+
+jobs:
+  # Not a required check: free models are sometimes unavailable, and that must not block a merge.
+  ai-review:
+    # Pull requests from forks are left out, so strangers cannot use up the free allowance.
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository
+      && github.event.pull_request.user.login != 'dependabot[bot]'
+      && !github.event.pull_request.draft
+      && (github.event.action != 'edited' || github.event.changes.base)
+    runs-on: ubuntu-latest
+    # It waits for the model and then for the other checks, to report their results.
+    timeout-minutes: 30
+    # Only the protected branches dev and main can use this environment's key.
+    environment:
+      name: ai-review
+      deployment: false
+    steps:
+      - uses: actions/checkout@v7
+      - run: python3 .github/scripts/ai_review.py
+        env:
+          PULL_REQUEST: ${{ github.event.pull_request.number }}
+          GITHUB_TOKEN: ${{ github.token }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}

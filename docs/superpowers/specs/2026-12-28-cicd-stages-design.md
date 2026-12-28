@@ -78,7 +78,7 @@ open ones are redirected there.
   `CODEOWNERS`.
 - "Tests pass" and "no skipped stage" cannot be bypassed by anyone. Only the
   approval step can, and only by the owner on a pull request.
-- `main` stays the default branch.
+- `main` stays the default branch. (Changed later the same day: it is now `dev`.)
 
 ## Known limits
 

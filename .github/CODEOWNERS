@@ -1,3 +1,2 @@
-# Changes to the automation and its rules need the owner's review.
-/.github/ @Zn3hd
-/release/ @Zn3hd
+# The owner is the only reviewer. GitHub asks them automatically, and only their approval counts.
+* @Zn3hd
