@@ -6,10 +6,11 @@ When resuming work, read this file and `TODO.md` first, then inspect only the re
 
 ### 2026-12-28 — Review pull requests automatically
 
-- Changed: the owner is now the code owner of every file, so GitHub asks them to review each pull request and only their approval counts. A new job sends the changes of each pull request into `dev` to a free OpenRouter model and posts the answer as one comment. The comment never approves or blocks anything.
+- Changed: the owner is now the code owner of every file, so GitHub asks them to review each pull request and only their approval counts. A new job reviews each pull request into `dev` with a free OpenRouter model and posts one comment: what is good, a checklist, and the things to revise. The comment never approves or blocks anything.
+- Changed: the checklist comes from GitHub's own check results, not from the model. Findings about files outside the pull request are dropped, and findings whose quoted line is not in the changes are marked "check by hand".
 - Safety: the job runs only the protected copy of its own script and never the pull request's code. Its key is stored in an environment that only `dev` and `main` can use.
-- Validation: nine tests cover the job against a stand-in for GitHub and OpenRouter, including busy models, refused keys and unreadable files.
-- Follow-up: the job starts working once it is on the default branch and the key is added. No live review has been made yet.
+- Validation: 18 tests cover the job against a stand-in for GitHub and OpenRouter, including invented findings, failed checks, busy models and refused keys. A sample comment was also rendered with GitHub's own formatter.
+- Follow-up: CodeQL, lint, type, dependency, secret and container scans do not exist here yet, so the checklist lists them as not checked. The job starts working once it is on the default branch and the key is added. No live review has been made yet.
 
 ### 2026-12-28 — Repair failing tests with mini-SWE-agent
 

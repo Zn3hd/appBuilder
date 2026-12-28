@@ -10,6 +10,7 @@ on:
     branches: [dev]
 
 permissions:
+  checks: read
   contents: read
   pull-requests: write
 
@@ -28,7 +29,8 @@ jobs:
       && !github.event.pull_request.draft
       && (github.event.action != 'edited' || github.event.changes.base)
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    # It waits for the model and then for the other checks, to report their results.
+    timeout-minutes: 30
     # Only the protected branches dev and main can use this environment's key.
     environment:
       name: ai-review

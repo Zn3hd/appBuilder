@@ -41,9 +41,10 @@ It can be merged when `tests` and `stage-order` pass and the owner has approved.
 The owner is asked to review automatically, and only their approval counts.
 Pushing again after an approval needs a new approval.
 
-An AI also reviews each pull request into `dev` and writes one comment, which it
-updates when you push again. It only gives advice: it can be wrong, and it neither
-approves nor blocks anything.
+An AI also reviews each pull request into `dev`. It writes one comment, which it
+updates when you push again: what is good, a checklist of what is resolved and what
+is not, and the things to revise. The checklist uses GitHub's real test results. The
+rest is advice: it can be wrong, and it neither approves nor blocks anything.
 
 ## If GitHub says no
 
@@ -60,7 +61,8 @@ approves nor blocks anything.
 - **AI review:** it uses free OpenRouter models, at least one of the 50 free requests a
   day for each push. Its key is `OPENROUTER_API_KEY` under Settings > Environments >
   **ai-review**. GitHub runs the copy of the job that is on the default branch.
-  Pull requests from forks and Dependabot are not reviewed.
+  Pull requests from forks and Dependabot are not reviewed. To change what it looks
+  for, edit `.github/scripts/ai_review_prompt.md`.
 - **Promote a stage:** open a pull request from `dev` to `sandbox`, then
   `sandbox` to `staging`, then `staging` to `main`.
 - **Test builds:** after a merge into `sandbox` or `staging`, open the **Stage
