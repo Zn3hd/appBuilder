@@ -343,7 +343,7 @@ def test_frontend_and_ai_status_are_served(tmp_path, monkeypatch):
     assert status.json()["model_available"] is True
     assert providers.status_code == 200
     assert {provider["id"] for provider in providers.json()["providers"]} == {
-        "ollama", "gemini", "groq", "openrouter",
+        "ollama", "cloudflare", "gemini", "groq", "openrouter",
     }
     assert "test-secret-provider-key" not in providers.text
     assert set(providers.json()["roles"]) == {
@@ -893,7 +893,8 @@ def test_invalid_agent_response_gets_one_schema_correction_attempt(tmp_path):
     assert "do not use numbered task strings" in generator.correction_prompt
 
 
-def test_generation_uses_selected_provider_and_model_for_each_agent_stage(tmp_path):
+@pytest.mark.parametrize("with_source", [False, True])
+def test_generation_uses_selected_provider_and_model_for_each_agent_stage(tmp_path, with_source):
     calls = []
     agent = StubPlanSuggestionGenerator()
 
@@ -914,9 +915,12 @@ def test_generation_uses_selected_provider_and_model_for_each_agent_stage(tmp_pa
         "reviewer": {"provider": "groq", "model": "gpt-oss-120b", "fallback_to_ollama": False},
         "tester": {"provider": "ollama", "model": "qwen2.5-coder:3b", "fallback_to_ollama": False},
     }
+    source = BytesIO()
+    with zipfile.ZipFile(source, "w") as archive:
+        archive.writestr("notes.py", "NOTES = []\n")
     run_id = service.create_run(
         [("requirements.md", b"Build a local notes application with persistent storage, clear input validation, useful errors, and a practical test plan for core user workflows.")],
-        None,
+        source.getvalue() if with_source else None,
         "Custom local deployment",
         role_settings=settings,
     )
@@ -927,9 +931,10 @@ def test_generation_uses_selected_provider_and_model_for_each_agent_stage(tmp_pa
 
     completed = service.get_run(run_id)
     assert completed["status"] == "complete"
+    # The context agent only picks from uploaded source, so it has no work without it.
     assert calls == [
         ("gemini", "flash-plan"),
-        ("gemini", "flash-context"),
+        *([("gemini", "flash-context")] if with_source else []),
         ("groq", "Qwen3.8-27B"),
         ("groq", "gpt-oss-120b"),
         ("ollama", "qwen2.5-coder:3b"),
@@ -940,6 +945,7 @@ def test_generation_uses_selected_provider_and_model_for_each_agent_stage(tmp_pa
         report = archive.read("AGENT_REPORT.md").decode("utf-8")
     assert "supervisor: configured gemini / flash-plan; used gemini / flash-plan." in report
     assert "reviewer: configured groq / gpt-oss-120b; used groq / gpt-oss-120b." in report
+    assert ("context: not used (no readable source was uploaded)." in report) is not with_source
     assert "Run estimate:" in report
 
 

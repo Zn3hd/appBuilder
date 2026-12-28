@@ -40,6 +40,7 @@ except ImportError:  # pragma: no cover - optional OCR dependency
 
 from workbench.ai import AIResponseError, AIServiceUnavailableError, PlanSuggestionGenerator
 from workbench.ai_providers import (
+    PROVIDERS,
     ROLE_IDS,
     daily_token_caps,
     fallback_ollama_model,
@@ -901,7 +902,7 @@ class GenerationService:
             raise GenerationError("Specify a deployment target of 1 to 500 characters.")
         selected_roles = role_settings or role_defaults()
         if ai_provider is not None:
-            if ai_provider not in {"ollama", "gemini", "groq", "openrouter"}:
+            if ai_provider not in PROVIDERS:
                 raise GenerationError("Choose a supported AI provider.")
             selected_model = validate_model_name(ai_model or selected_roles["supervisor"]["model"])
             selected_roles = {
@@ -921,7 +922,7 @@ class GenerationService:
         for role in ROLE_IDS:
             settings = selected_roles[role]
             provider = settings.get("provider")
-            if provider not in {"ollama", "gemini", "groq", "openrouter"}:
+            if provider not in PROVIDERS:
                 raise GenerationError(f"Choose a supported provider for the {role} role.")
             try:
                 model = validate_model_name(str(settings.get("model", "")))
@@ -1206,24 +1207,28 @@ class GenerationService:
         try:
             self._require_worker_active(run_id, worker_attempt, "generating")
             plan = GenerationPlan.model_validate(state["plan"])
-            state = self._update(
-                run_dir,
-                state,
-                expected_attempt_id=worker_attempt,
-                stage="Context agent is selecting relevant source excerpts.",
-            )
-            source_context = self._ask_agent(
-                CONTEXT_PROMPT,
-                (
-                    f"Approved implementation plan:\n{plan.model_dump_json(indent=2)}\n\n"
-                    f"Requirements:\n{state['requirements_text']}\n\n"
-                    f"Available source excerpts:\n{json.dumps(state['source_files'], ensure_ascii=False)}"
-                ),
-                ContextOutput,
-                role="context",
-                state=state,
-                run_dir=run_dir,
-            )
+            if state["source_files"]:
+                state = self._update(
+                    run_dir,
+                    state,
+                    expected_attempt_id=worker_attempt,
+                    stage="Context agent is selecting relevant source excerpts.",
+                )
+                source_context = self._ask_agent(
+                    CONTEXT_PROMPT,
+                    (
+                        f"Approved implementation plan:\n{plan.model_dump_json(indent=2)}\n\n"
+                        f"Requirements:\n{state['requirements_text']}\n\n"
+                        f"Available source excerpts:\n{json.dumps(state['source_files'], ensure_ascii=False)}"
+                    ),
+                    ContextOutput,
+                    role="context",
+                    state=state,
+                    run_dir=run_dir,
+                )
+            else:
+                # Nothing to choose from, so don't spend a model call on it.
+                source_context = ContextOutput(summary="No readable source was uploaded.")
             available_sources = {
                 item["path"]: item for item in state["source_files"]
             }
@@ -1295,7 +1300,7 @@ class GenerationService:
                 )
                 code = self._ask_agent(
                     CODEGEN_PROMPT, repair_prompt, CodeOutput,
-                    role="code_generator", state=state, run_dir=run_dir,
+                    role="code_generator", state=state, run_dir=run_dir, thinking="medium",
                 )
                 self._require_worker_active(run_id, worker_attempt, "generating")
                 candidate = self._validate_code_files(code.files)
@@ -1393,7 +1398,7 @@ class GenerationService:
                 )
                 repaired = self._ask_agent(
                     CODEGEN_PROMPT, repair_prompt, CodeOutput,
-                    role="code_generator", state=state, run_dir=run_dir,
+                    role="code_generator", state=state, run_dir=run_dir, thinking="medium",
                 )
                 self._require_worker_active(run_id, worker_attempt, "generating")
                 candidate = self._validate_code_files(repaired.files)
@@ -1441,6 +1446,7 @@ class GenerationService:
                 packaging_checks,
                 state.get("roles", {}),
                 state.get("token_usage", {}),
+                context_used=bool(state["source_files"]),
             )
             artifact_name = f"project-{worker_attempt}.zip"
             self._write_archive(run_dir / artifact_name, files)
@@ -1489,6 +1495,7 @@ class GenerationService:
         state: dict[str, Any] | None,
         run_dir: Path | None,
         fixed_client: PlanSuggestionGenerator | None,
+        thinking: str | None = None,
     ) -> dict[str, object]:
         settings = state["roles"][role] if state is not None else None
         worker_attempt = state["attempt_id"] if state is not None else None
@@ -1496,6 +1503,8 @@ class GenerationService:
             client = fixed_client or (
                 self._client_for_role(state, role) if state is not None else self.ai_client
             )
+            if thinking is not None and getattr(client, "thinking", None) is not None:
+                client.thinking = thinking
             response = self._generate_with_budget(client, system_prompt, user_prompt, role, state, run_dir)
         except AIResponseError:
             raise
@@ -1634,7 +1643,7 @@ class GenerationService:
                 "reserved_tokens": usage.get(provider, {}).get("reserved_tokens", 0),
                 "cap": caps.get(provider),
             }
-            for provider in ("ollama", "gemini", "groq", "openrouter")
+            for provider in PROVIDERS
         }
 
     def _ask_agent(
@@ -1647,6 +1656,7 @@ class GenerationService:
         role: str = "supervisor",
         state: dict[str, Any] | None = None,
         run_dir: Path | None = None,
+        thinking: str | None = None,
     ) -> Any:
         key = None
         worker_attempt = state["attempt_id"] if state is not None else None
@@ -1690,6 +1700,7 @@ class GenerationService:
             state=state,
             run_dir=run_dir,
             fixed_client=ai_client,
+            thinking=thinking,
         )
         try:
             output = response_type.model_validate(response)
@@ -1711,6 +1722,7 @@ class GenerationService:
                     state=state,
                     run_dir=run_dir,
                     fixed_client=ai_client,
+                    thinking=thinking,
                 )
                 output = response_type.model_validate(corrected_response)
             except (AIResponseError, AIServiceUnavailableError):
@@ -1817,6 +1829,7 @@ class GenerationService:
         packaging_checks: list[dict[str, str]] | None = None,
         roles: dict[str, dict[str, Any]] | None = None,
         token_usage: dict[str, Any] | None = None,
+        context_used: bool = True,
     ) -> str:
         lines = [
             "# Generation report",
@@ -1847,6 +1860,9 @@ class GenerationService:
         )
         lines.extend(["", "## AI providers and approximate token usage", ""])
         for role in ROLE_IDS:
+            if role == "context" and not context_used:
+                lines.append("- context: not used (no readable source was uploaded).")
+                continue
             settings = (roles or {}).get(role, {})
             configured_provider = settings.get("provider", "unknown")
             configured_model = settings.get("model", "unknown")
@@ -1917,7 +1933,7 @@ class GenerationService:
             migrated_roles = role_defaults()
             legacy_provider = state.get("ai_provider")
             legacy_model = state.get("ai_model")
-            if legacy_provider in {"ollama", "gemini", "groq", "openrouter"}:
+            if legacy_provider in PROVIDERS:
                 for settings in migrated_roles.values():
                     settings["provider"] = legacy_provider
                     settings["actual_provider"] = legacy_provider

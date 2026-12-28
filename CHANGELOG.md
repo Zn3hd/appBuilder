@@ -4,6 +4,13 @@ This file is the compact continuity record for ongoing development. Add an entry
 
 When resuming work, read this file and `TODO.md` first, then inspect only the relevant code and Git diff. Do not use this log as a substitute for source code or test results.
 
+### 2026-12-28 — Use free Cloudflare and OpenRouter models
+
+- Changed: added Cloudflare Workers AI as a provider. The defaults are now GPT-OSS 120B (supervisor, context), Qwen 3.8 27B (code generator) and GLM 5.3 (reviewer, tester), replacing the retired Gemini 2.5 Flash and Groq names that no longer match Groq's list. The context agent is skipped when no readable source was uploaded. Qwen uses low thinking for first drafts and medium for repairs.
+- Changed: used-up daily allowances, blocked privacy settings, refused keys and cut-off replies now have their own messages, and none of them is retried. JSON is accepted when a model adds thinking text or code fences around it. Values ending in `_API_TOKEN` are redacted like keys.
+- Validation: 237 tests passed and four opt-in Docker tests skipped locally, including requests sent through the installed Cloudflare and OpenRouter adapters to a local stand-in server. CI now installs the provider libraries so these also run there. A sandbox package was built, installed and started on Windows.
+- Follow-up: no live model call has been made yet; it needs the owner's keys. Check JSON replies from all three models and the time Qwen takes to write a long reply.
+
 ### 2026-12-28 — Add staged CI/CD and branch rules
 
 - Changed: added the stages `dev`, `sandbox`, `staging` and `main` (prod), with a stage-order check, a Windows package per stage and a prod release that waits for the owner's approval. Contributors can push only to `feature/*` and `fix/*`. Dependabot now targets `dev`. See `CONTRIBUTING.md`; the branch rules are recorded in `.github/rulesets`.
