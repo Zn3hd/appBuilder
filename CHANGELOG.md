@@ -4,6 +4,13 @@ This file is the compact continuity record for ongoing development. Add an entry
 
 When resuming work, read this file and `TODO.md` first, then inspect only the relevant code and Git diff. Do not use this log as a substitute for source code or test results.
 
+### 2026-12-28 — Review pull requests automatically
+
+- Changed: the owner is now the code owner of every file, so GitHub asks them to review each pull request and only their approval counts. A new job sends the changes of each pull request into `dev` to a free OpenRouter model and posts the answer as one comment. The comment never approves or blocks anything.
+- Safety: the job runs only the protected copy of its own script and never the pull request's code. Its key is stored in an environment that only `dev` and `main` can use.
+- Validation: nine tests cover the job against a stand-in for GitHub and OpenRouter, including busy models, refused keys and unreadable files.
+- Follow-up: the job starts working once it is on the default branch and the key is added. No live review has been made yet.
+
 ### 2026-12-28 — Repair failing tests with mini-SWE-agent
 
 - Changed: when tests fail, mini-SWE-agent now fixes the code step by step inside a test container instead of rewriting the whole project from shortened files. It uses the code generator's model, with limits of 15 steps, 10 minutes and 60 seconds per command. Token budgets, redaction and cancellation apply to every step. Finished repairs are saved, so resuming a run doesn't pay for them again. The repair history shows each step.
