@@ -7,6 +7,13 @@ Bounded self-correction and release gates are documented in
 sandbox cancellation, protects tests during repairs and records repair outcomes.
 [Phase 4](PHASE4_IMPLEMENTATION.md) adds budget admission, durable jobs and checkpoint resume.
 
+## Versions and contributing
+
+Ready-to-run Windows versions are under [Releases](https://github.com/Zn3hd/appBuilder/releases).
+Changes move through `dev`, `sandbox`, `staging` and `main` (prod). Sandbox and
+staging builds keep their own data and use their own port, so they can run next
+to prod. See [CONTRIBUTING.md](CONTRIBUTING.md) before pushing a change.
+
 ## Requirements
 
 - Python 3.11 or newer
