@@ -148,8 +148,11 @@ def test_the_checklist_comes_from_github_and_not_from_the_model(services, review
 def test_it_waits_for_the_other_checks(services, review):
     services.checks.insert(0, [check("tests", None, "queued"), check("package", None, "queued")])
     services.checks.insert(0, [])
+    services.checks[-1].append(check("CodeQL"))
+    services.checks.insert(-1, [check("tests"), check("Analyze (python)", None, "in_progress")])
     review()
-    assert "Build passes" in section(services.comment, "Already resolved", "To be resolved")
+    resolved = section(services.comment, "Already resolved", "To be resolved")
+    assert "Build passes" in resolved and "CodeQL passes" in resolved
 
 
 @pytest.mark.parametrize(("changes", "shown", "by_hand", "expected"), [

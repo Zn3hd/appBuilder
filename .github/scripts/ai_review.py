@@ -164,10 +164,12 @@ def usable_findings(answer, files):
 
 
 def wait_for_checks(url, token):
-    """Return the check results. The job named "tests" ends last, so wait for that one."""
+    """Return the check results, once "tests" and every check on the checklist have ended."""
+    listed = tuple(prefix for prefixes in CHECKS.values() for prefix in prefixes)
     for attempt in range(CHECK_ATTEMPTS):
         runs = all_pages(url, token, "check_runs")
-        if any(run["name"] == "tests" and run["status"] == "completed" for run in runs):
+        running = any(run["status"] != "completed" and run["name"].casefold().startswith(listed) for run in runs)
+        if not running and any(run["name"] == "tests" and run["status"] == "completed" for run in runs):
             break
         if attempt < CHECK_ATTEMPTS - 1:
             time.sleep(CHECK_INTERVAL)
